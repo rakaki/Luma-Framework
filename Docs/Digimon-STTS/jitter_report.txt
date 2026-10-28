@@ -1,0 +1,3 @@
+=== jitter probe ===
+A: Digimon Story Time Stranger_2026.10.26_13.37.37_frame2305.rdc  blocks=0 err=None
+B: Digimon Story Time Stranger_2026.10.26_13.37.37_frame4641.rdc  blocks=0 err=None

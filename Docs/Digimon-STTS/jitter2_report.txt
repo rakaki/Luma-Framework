@@ -1,0 +1,60 @@
+
+######## A : Digimon Story Time Stranger_2026.10.26_13.37.37_frame2305.rdc
+-- event 31  vs=ResourceId::3048  indices=6
+   reflection cbuffers: 1
+   cb 'Constants' bind=? vars=1
+      var 'CorrectRenderViewParams' off=0
+   GetConstantBlocks -> 1
+-- event 63  vs=ResourceId::55916  indices=4375
+   reflection cbuffers: 2
+   cb 'Constants' bind=? vars=4
+      var 'VertexWorldToViewPos' off=0
+      var 'LightViewProj' off=16
+      var 'NormalShadowBias' off=80
+      var 'CameraPosition' off=84
+   cb 'Constants' bind=? vars=1
+      var 'MatrixPalette' off=0
+   GetConstantBlocks -> 2
+-- event 77  vs=ResourceId::55808  indices=4693
+   reflection cbuffers: 2
+   cb 'Constants' bind=? vars=6
+      var 'VertexWorldToViewPos' off=0
+      var 'View' off=16
+      var 'LightViewProj' off=80
+      var 'NormalShadowBias' off=144
+      var 'CameraPosition' off=148
+      var 'ViewOffset' off=160
+   cb 'Constants' bind=? vars=1
+      var 'MatrixPalette' off=0
+   GetConstantBlocks -> 2
+
+######## B : Digimon Story Time Stranger_2026.10.26_13.37.37_frame4641.rdc
+-- event 37  vs=ResourceId::3048  indices=6
+   reflection cbuffers: 1
+   cb 'Constants' bind=? vars=1
+      var 'CorrectRenderViewParams' off=0
+   GetConstantBlocks -> 1
+-- event 69  vs=ResourceId::55916  indices=4375
+   reflection cbuffers: 2
+   cb 'Constants' bind=? vars=4
+      var 'VertexWorldToViewPos' off=0
+      var 'LightViewProj' off=16
+      var 'NormalShadowBias' off=80
+      var 'CameraPosition' off=84
+   cb 'Constants' bind=? vars=1
+      var 'MatrixPalette' off=0
+   GetConstantBlocks -> 2
+-- event 83  vs=ResourceId::55808  indices=4693
+   reflection cbuffers: 2
+   cb 'Constants' bind=? vars=6
+      var 'VertexWorldToViewPos' off=0
+      var 'View' off=16
+      var 'LightViewProj' off=80
+      var 'NormalShadowBias' off=144
+      var 'CameraPosition' off=148
+      var 'ViewOffset' off=160
+   cb 'Constants' bind=? vars=1
+      var 'MatrixPalette' off=0
+   GetConstantBlocks -> 2
+
+=== DIFF (same block index+size) ===

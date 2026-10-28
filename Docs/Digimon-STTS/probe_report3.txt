@@ -1,0 +1,6 @@
+=== PROBE v3: fullscreen pass bindings ===
+--- save/export methods ---
+ExportCapture, SaveCaptureTo
+
+=== FULLSCREEN / LOW-INDEX PASSES ===
+event  idx  RTV(write)                 DSV        SRVs(read)

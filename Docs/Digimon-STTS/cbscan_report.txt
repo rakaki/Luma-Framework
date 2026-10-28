@@ -1,0 +1,38 @@
+file Digimon Story Time Stranger_2026.10.27_11.45.55_frame11316.rdc replay <Result: 'Success'>
+buffers=2726
+largest: [(1000000000000000334, 33554432), (1000000000000000335, 33554432), (1000000000000000539, 33554432), (1000000000000000540, 33554432), (1000000000000000743, 33554432), (1000000000000000744, 33554432)]
+
+bound cbuffer res=2172 size=8388608
+  floats=2097152
+  candidate $Params offsets (bytes): [3024, 3040, 7856, 9184]
+  --- decoded at +3024 ---
+   DiffuseColor                      +1,          +1,          +0,          +0
+   wCameraPosition                   +1,          +1,          +0,          +0
+   wCameraRightVector          +0.86275,   +0.098405,   +0.076458,     +1.7261
+   wCameraUpVector             +0.15302,      +1.343,    -0.18539,     -2.1799
+   wCameraFrontVector          +0.62413,    +0.19682,    -0.75617,     -0.6967
+   wCameraProjJitter           +0.62411,    +0.19681,    -0.75614,    -0.49668
+   ColorTextureSize                  +0,          +0,          +0,          +0
+   TemporalAAParams0                 +0,          +0,          +0,          +0
+   TemporalAAParams1                 +0,          +0,          +0,          +0
+   TemporalAAParams2                 +0,          +0,          +0,          +0
+   TemporalAAParams3                 +0,          +0,          +0,          +0
+   TemporalAAParams4                 +0,          +0,          +0,          +0
+   TemporalAAParams5                 +0,          +0,          +0,          +0
+   TemporalAAParams6                 +0,          +0,          +0,          +0
+   CorrectHistoryViewParams          +0,          +0,          +0,          +0
+   PrevViewProj:
+              +0,          +0,          +0,          +0
+              +0,          +0,          +0,          +0
+              +0,          +0,          +0,          +0
+              +0,          +0,          +0,          +0
+   DepthViewProj:
+              +1,          +1,          +0,          +0
+              +0,          +0,          +0,          +0
+              +0,          +0,          +0,          +0
+              +0,          +0,          +0,          +0
+   ViewProj:
+              +0,          +0,          +0,          +0
+              +0,          +0,          +0,          +0
+              +0,          +0,          +0,          +0
+              +0,          +0,          +0,          +0

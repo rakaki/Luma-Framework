@@ -1,0 +1,12 @@
+controller: <Result: 'Success'>
+
+-- 2717  R8G8_UINT 2560x1440
+   READ FAIL: ValueError('too many values to unpack (expected 2)')
+-- 78375  R32_TYPELESS 2560x1440
+   READ FAIL: ValueError('too many values to unpack (expected 2)')
+-- 78370  R16G16B16A16_TYPELESS 2560x1440
+   READ FAIL: ValueError('too many values to unpack (expected 2)')
+-- 2258  R11G11B10_FLOAT 2560x1440
+   READ FAIL: ValueError('too many values to unpack (expected 2)')
+-- 2739  R32_TYPELESS 2560x1440
+   READ FAIL: ValueError('too many values to unpack (expected 2)')

@@ -1,0 +1,9 @@
+using: Digimon Story Time Stranger_2026.10.27_11.45.55_frame11316.rdc
+replay <Result: 'Success'>
+TAA pass event=71451 outs=[(1280, 'R11G11B10_FLOAT'), (76392, 'R16G16B16A16_TYPELESS'), (76397, 'R32_TYPELESS')]
+MV texture: 76392 R16G16B16A16_TYPELESS 2560x1440
+  mv.x(UV): min=0.000000 p1=0.000003 p50=0.090637 p99=0.608887 max=0.648438
+     in pixels: min=0.00 p50=232.03 p99=1558.75 max=1660.00
+  mv.y(UV): min=0.000000 p1=0.000371 p50=0.103577 p99=0.585449 max=0.791992
+     in pixels: min=0.00 p50=265.16 p99=1498.75 max=2027.50
+  nonzero ratio: 99.5% of 810 samples

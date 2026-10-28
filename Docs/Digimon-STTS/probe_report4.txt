@@ -1,0 +1,31 @@
+=== PROBE v4 ===
+total actions=5019 draws=4955
+
+--- first 12 draws ---
+ev=31 idx=6 verts=-1 name=''
+ev=63 idx=4375 verts=-1 name=''
+ev=77 idx=4693 verts=-1 name=''
+ev=91 idx=5617 verts=-1 name=''
+ev=105 idx=6817 verts=-1 name=''
+ev=119 idx=258 verts=-1 name=''
+ev=133 idx=185 verts=-1 name=''
+ev=147 idx=953 verts=-1 name=''
+ev=161 idx=4277 verts=-1 name=''
+ev=175 idx=93 verts=-1 name=''
+ev=185 idx=96 verts=-1 name=''
+ev=199 idx=681 verts=-1 name=''
+
+--- setev probe ---
+target event=185
+SetEventID(e)          FAIL NotImplementedError("Wrong number or type of arguments for overloaded function 'CaptureContext_SetEventID'.\n  Possible C/C++ prototypes are:\n    ICaptureContext::SetEventID(rdcarray< ICaptureViewer * > const &,uint32_t,uint32_t,bool)\n    ICaptureContext::SetEventID(rdcarray< ICaptureViewer * > const &,uint32_t,uint32_t)\n")
+SetEventID(e,0)        FAIL NotImplementedError("Wrong number or type of arguments for overloaded function 'CaptureContext_SetEventID'.\n  Possible C/C++ prototypes are:\n    ICaptureContext::SetEventID(rdcarray< ICaptureViewer * > const &,uint32_t,uint32_t,bool)\n    ICaptureContext::SetEventID(rdcarray< ICaptureViewer * > const &,uint32_t,uint32_t)\n")
+SetEventID([],0,e,0)   FAIL TypeError("in method 'CaptureContext_SetEventID', argument 5 of type 'bool'")
+
+--- generic pipeline state probe ---
+CurPipelineState() -> <class 'renderdoc.PipeState'>
+GetOutputTargets             -> [<Swig Object of type 'Descriptor *' at 0x00000243C08204F0>, <Swig Object of type 'Descriptor *' at 0x00000243C0820530>, <Swig Object of type 'Descriptor *' at 0x00000243C0820570>, <Swig Object of type 'Descriptor *' at 0x00000243C08205B0>, <Swig Object of type 'Descriptor *' at 0x00000243C08205F0>, <Swig Object of type 'Descriptor *' at 0x00000243C0820670>, <Swig Object of type 'Descriptor *' at 0x00000243C08206B0>, <Swig Object of type 'Descriptor *' at 0x00000243C08206F0>]
+GetDepthTarget               -> <Swig Object of type 'Descriptor *' at 0x00000243C0820630>
+GetReadOnlyResources(Pixel)  -> [<Swig Object of type 'UsedDescriptor *' at 0x00000243C0820630>]
+GetShader(Pixel)             -> ResourceId::780
+--- state fields ---
+Abbrev, GetAllUsedDescriptors, GetBlendFactor, GetColorBlends, GetComputePipelineObject, GetConstantBlock, GetConstantBlocks, GetDepthResolveTarget, GetDepthTarget, GetDepthTestState, GetDescriptorAccess, GetGraphicsPipelineObject, GetIBuffer, GetOutputTargets, GetPrimitiveTopology, GetRasterState, GetRasterizedStream, GetReadOnlyResources, GetReadWriteResources, GetResourceLayout, GetRestartIndex, GetSamplers, GetScissor, GetShader, GetShaderEntryPoint, GetShaderMessages, GetShaderReflection, GetStencilFaces, GetVBuffers, GetVertexInputs, GetViewport, HasAlignedPostVSData, IsCaptureD3D11, IsCaptureD3D12, IsCaptureGL, IsCaptureLoaded, IsCaptureVK, IsIndependentBlendingEnabled, IsRestartEnabled, IsStencilTestEnabled, IsTessellationEnabled, MultiviewBroadcastCount, OutputAbbrev, SupportsBarriers, SupportsResourceArrays, acquire, append, disown, next, own, this, thisown

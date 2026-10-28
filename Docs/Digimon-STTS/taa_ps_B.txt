@@ -1,0 +1,716 @@
+Shader hash 9f4b5bc6-f3886087-5dba1283-c14fcd18
+
+ps_5_0
+      dcl_globalFlags refactoringAllowed
+      dcl_constantbuffer cb0[27] ($Params), immediateIndexed
+      dcl_sampler $ColorSamplerSmp (s0), mode_default
+      dcl_sampler $DepthSamplerSmp (s1), mode_default
+      dcl_sampler $ColorHistorySamplerSmp (s2), mode_default
+      dcl_sampler $TemporalAAHistoryDepthSamplerSmp (s3), mode_default
+      dcl_resource_texture2d (float,float,float,float) $ColorSampler (t0)
+      dcl_resource_texture2d (float,float,float,float) $DepthSampler (t1)
+      dcl_resource_texture2d (float,float,float,float) $ColorHistorySampler (t2)
+      dcl_resource_texture2d (float,float,float,float) $TemporalAAHistoryDepthSampler (t3)
+      dcl_resource_texture2d (uint,uint,uint,uint) $ZPrePassSampler (t4)
+      dcl_input_ps linear v0.xy
+      dcl_input_ps linear v0.zw
+      dcl_input_ps linear v1.xyzw
+      dcl_output o0.xyzw
+      dcl_output o1.xyzw
+      dcl_output o2.x
+      dcl_temps 18
+      dcl_indexableTemp x0[10], 4
+   0: sample_indexable(texture2d)(float,float,float,float) r0.y, v0.xyxx, $DepthSampler.yxzw, $DepthSamplerSmp
+   1: resinfo_indexable(texture2d)(uint,uint,uint,uint)_float r1.xy, l(0), $ZPrePassSampler.xyzw
+   2: mul r1.zw, r1.xxxy, v0.xxxy
+   3: ftoi r2.xy, r1.zwzz
+   4: mov r2.zw, l(0, 0, 0, 0)
+   5: ld_indexable(texture2d)(uint,uint,uint,uint) r1.z, r2.xyzw, $ZPrePassSampler.yzxw
+   6: and r1.w, r1.z, l(2)
+   7: utof r1.w, r1.w
+   8: min r1.w, r1.w, l(1.000000)
+   9: add r2.x, -r1.w, l(1.000000)
+  10: mad r2.xy, wCameraProjJitter.xyxx, r2.xxxx, v0.zwzz
+  11: mul r2.x, r2.x, wCameraRightVector.w
+  12: mul r2.y, r2.y, wCameraUpVector.w
+  13: mad r2.xzw, r2.xxxx, wCameraRightVector.xxyz, wCameraFrontVector.xxyz
+  14: mad r2.xyz, r2.yyyy, wCameraUpVector.xyzx, r2.xzwx
+  15: mad r2.xyz, r2.xyzx, r0.yyyy, wCameraPosition.xyzx
+  16: mov r2.w, l(1.000000)
+  17: dp4 r3.x, r2.xyzw, wCameraViewProj[0].xyzw
+  18: dp4 r3.y, r2.xyzw, wCameraViewProj[1].xyzw
+  19: dp4 r3.z, r2.xyzw, wCameraViewProj[3].xyzw
+  20: div r3.xy, r3.xyxx, r3.zzzz
+  21: mul r4.x, r3.x, l(0.500000)
+  22: mad r5.xy, r3.xyxx, l(0.500000, 0.500000, 0.000000, 0.000000), l(0.500000, 0.500000, 0.000000, 0.000000)
+  23: div r6.xy, l(1.000000, 1.000000, 1.000000, 1.000000), ColorTextureSize.xyxx
+  24: mov r7.xy, -r6.xyxx
+  25: add r3.zw, r6.xxxy, r6.xxxy
+  26: mov x0[0].xy, l(0, 0, 0, 0)
+  27: mov r7.z, l(0)
+  28: mov x0[1].xy, r7.xzxx
+  29: mov r6.z, l(0)
+  30: mov x0[2].xy, r6.xzxx
+  31: mov x0[3].xy, r6.zyzz
+  32: mov x0[4].xy, r7.zyzz
+  33: mov x0[5].xy, r6.xyxx
+  34: mov r6.w, -r6.x
+  35: mov x0[6].xy, r6.wyww
+  36: mov x0[7].xy, r7.xyxx
+  37: mul r8.xy, r6.xyxx, l(1.000000, -1.000000, 0.000000, 0.000000)
+  38: mov x0[8].xy, r8.xyxx
+  39: mov x0[9].xy, r3.zwzz
+  40: mov r5.z, -r5.y
+  41: mov r9.x, -r6.x
+  42: mov r9.yz, l(0.000000, 1.000000, 0.000000, 0.000000)
+  43: add r3.zw, r5.xxxz, r9.xxxy
+  44: mul r3.zw, r3.zzzw, v1.zzzw
+  45: sample_indexable(texture2d)(float,float,float,float) r9.w, r3.zwzz, $DepthSampler.yzwx, $DepthSamplerSmp
+  46: lt r3.z, r9.w, r0.y
+  47: mov r0.xz, l(-1, 0, 2, 0)
+  48: movc r3.zw, r3.zzzz, r9.zzzw, r0.xxxy
+  49: mov r8.zw, l(0.000000, 0.000000, 1.000000, 0.500000)
+  50: add r5.xy, r5.xzxx, r8.xzxx
+  51: mul r5.xy, r5.xyxx, v1.zwzz
+  52: sample_indexable(texture2d)(float,float,float,float) r0.w, r5.xyxx, $DepthSampler.yzwx, $DepthSamplerSmp
+  53: lt r0.x, r0.w, r3.w
+  54: movc r0.xz, r0.xxxx, r0.zzwz, r3.zzwz
+  55: mad r4.z, -r3.y, l(0.500000), l(0.500000)
+  56: mov r5.xz, l(0.500000, 0.000000, 0.000000, 0.000000)
+  57: mov r5.y, r6.y
+  58: add r3.yz, r4.xxzx, r5.xxyx
+  59: mul r3.yz, r3.yyzy, v1.zzwz
+  60: sample_indexable(texture2d)(float,float,float,float) r5.w, r3.yzyy, $DepthSampler.yzwx, $DepthSamplerSmp
+  61: lt r3.y, r5.w, r0.z
+  62: movc r0.xz, r3.yyyy, r5.zzwz, r0.xxzx
+  63: add r3.yz, r4.xxzx, r8.wwyw
+  64: mul r3.yz, r3.yyzy, v1.zzwz
+  65: sample_indexable(texture2d)(float,float,float,float) r8.y, r3.yzyy, $DepthSampler.yxzw, $DepthSamplerSmp
+  66: lt r3.y, r8.y, r0.z
+  67: mov r8.xz, l(4, 0, 5, 0)
+  68: movc r0.xz, r3.yyyy, r8.xxyx, r0.xxzx
+  69: mad r4.w, r3.x, l(0.500000), l(0.500000)
+  70: add r3.xy, r6.xyxx, r4.wzww
+  71: mul r3.xy, r3.xyxx, v1.zwzz
+  72: sample_indexable(texture2d)(float,float,float,float) r8.w, r3.xyxx, $DepthSampler.yzwx, $DepthSamplerSmp
+  73: lt r3.x, r8.w, r0.z
+  74: movc r0.xz, r3.xxxx, r8.zzwz, r0.xxzx
+  75: add r3.xy, r4.xzxx, l(0.500000, 0.000000, 0.000000, 0.000000)
+  76: mad r3.zw, r6.xxxy, l(0.000000, 0.000000, -1.000000, 1.000000), r3.xxxy
+  77: mul r3.zw, r3.zzzw, v1.zzzw
+  78: sample_indexable(texture2d)(float,float,float,float) r4.y, r3.zwzz, $DepthSampler.yxzw, $DepthSamplerSmp
+  79: lt r3.z, r4.y, r0.z
+  80: mov r4.xz, l(6, 0, 7, 0)
+  81: movc r0.xz, r3.zzzz, r4.xxyx, r0.xxzx
+  82: add r3.zw, r7.xxxy, r3.xxxy
+  83: mul r3.zw, r3.zzzw, v1.zzzw
+  84: sample_indexable(texture2d)(float,float,float,float) r4.w, r3.zwzz, $DepthSampler.yzwx, $DepthSamplerSmp
+  85: lt r3.z, r4.w, r0.z
+  86: movc r0.xz, r3.zzzz, r4.zzwz, r0.xxzx
+  87: mad r3.zw, r6.xxxy, l(0.000000, 0.000000, 1.000000, -1.000000), r3.xxxy
+  88: mul r3.zw, r3.zzzw, v1.zzzw
+  89: sample_indexable(texture2d)(float,float,float,float) r3.w, r3.zwzz, $DepthSampler.zwyx, $DepthSamplerSmp
+  90: lt r4.x, r3.w, r0.z
+  91: mov r3.z, l(8)
+  92: movc r0.xz, r4.xxxx, r3.zzwz, r0.xxzx
+  93: mad r4.xz, r6.xxyx, l(2.000000, 0.000000, 2.000000, 0.000000), r3.xxyx
+  94: mul r4.xz, r4.xxzx, v1.zzwz
+  95: sample_indexable(texture2d)(float,float,float,float) r3.z, r4.xzxx, $DepthSampler.yzxw, $DepthSamplerSmp
+  96: lt r0.z, r3.z, r0.z
+  97: movc r0.x, r0.z, l(9), r0.x
+  98: ilt r0.z, l(0), r0.x
+  99: if_nz r0.z
+ 100:   ftou r0.z, r1.w
+ 101:   mov r4.xz, x0[r0.x + 0].xxyx
+ 102:   add r4.xz, r3.xxyx, r4.xxzx
+ 103:   mul r4.xz, r4.xxzx, v1.zzwz
+ 104:   mul r1.xy, r1.xyxx, r4.xzxx
+ 105:   ftoi r7.xy, r1.xyxx
+ 106:   mov r7.zw, l(0, 0, 0, 0)
+ 107:   ld_indexable(texture2d)(uint,uint,uint,uint) r0.x, r7.xyzw, $ZPrePassSampler.xyzw
+ 108:   and r1.x, r0.x, l(3)
+ 109:   utof r1.x, r1.x
+ 110:   add_sat r1.x, r1.x, l(-1.000000)
+ 111:   ftou r1.x, r1.x
+ 112:   ult r0.z, l(0), r0.z
+ 113:   ult r1.x, l(0), r1.x
+ 114:   and r0.z, r0.z, r1.x
+ 115:   if_nz r0.z
+ 116:     sample_indexable(texture2d)(float,float,float,float) r7.xyzw, v0.xyxx, $ColorSampler.xyzw, $ColorSamplerSmp
+ 117:     mov o0.xyzw, r7.xyzw
+ 118:     mov o1.xyzw, r7.xyzw
+ 119:     mov o2.x, r0.y
+ 120:     ret
+ 121:   endif
+ 122:   umax r1.z, r0.x, r1.z
+ 123: endif
+ 124: mov r7.x, TemporalAAPrevViewProj[0].x
+ 125: mov r7.y, TemporalAAPrevViewProj[1].x
+ 126: mov r7.z, TemporalAAPrevViewProj[2].x
+ 127: mov r7.w, TemporalAAPrevViewProj[3].x
+ 128: dp4 r1.x, r7.xyzw, r2.xyzw
+ 129: mov r10.x, TemporalAAPrevViewProj[0].y
+ 130: mov r10.y, TemporalAAPrevViewProj[1].y
+ 131: mov r10.z, TemporalAAPrevViewProj[2].y
+ 132: mov r10.w, TemporalAAPrevViewProj[3].y
+ 133: dp4 r1.y, r10.xyzw, r2.xyzw
+ 134: mov r11.x, TemporalAAPrevViewProj[0].w
+ 135: mov r11.y, TemporalAAPrevViewProj[1].w
+ 136: mov r11.z, TemporalAAPrevViewProj[2].w
+ 137: mov r11.w, TemporalAAPrevViewProj[3].w
+ 138: dp4 r0.x, r11.xyzw, r2.xyzw
+ 139: div r0.xz, r1.xxyx, r0.xxxx
+ 140: mad r5.xy, r0.xzxx, l(0.500000, 0.500000, 0.000000, 0.000000), l(0.500000, 0.500000, 0.000000, 0.000000)
+ 141: add r5.z, -r5.y, l(1.000000)
+ 142: add r0.xz, -r3.xxyx, r5.xxzx
+ 143: ge r0.xz, abs(r0.xxzx), r6.xxyx
+ 144: or r0.x, r0.z, r0.x
+ 145: if_nz r0.x
+ 146:   lt r0.x, l(0.500000), TemporalAAParams4.z
+ 147:   if_nz r0.x
+ 148:     mov r12.x, TemporalAADepthViewProj[0].x
+ 149:     mov r12.y, TemporalAADepthViewProj[1].x
+ 150:     mov r12.z, TemporalAADepthViewProj[2].x
+ 151:     mov r12.w, TemporalAADepthViewProj[3].x
+ 152:     dp4 r1.x, r12.xyzw, r2.xyzw
+ 153:     mov r12.x, TemporalAADepthViewProj[0].y
+ 154:     mov r12.y, TemporalAADepthViewProj[1].y
+ 155:     mov r12.z, TemporalAADepthViewProj[2].y
+ 156:     mov r12.w, TemporalAADepthViewProj[3].y
+ 157:     dp4 r1.y, r12.xyzw, r2.xyzw
+ 158:     mov r12.x, TemporalAADepthViewProj[0].w
+ 159:     mov r12.y, TemporalAADepthViewProj[1].w
+ 160:     mov r12.z, TemporalAADepthViewProj[2].w
+ 161:     mov r12.w, TemporalAADepthViewProj[3].w
+ 162:     dp4 r0.x, r12.xyzw, r2.xyzw
+ 163:     div r0.xz, r1.xxyx, r0.xxxx
+ 164:     mad r2.xy, r0.xzxx, l(0.500000, 0.500000, 0.000000, 0.000000), l(0.500000, 0.500000, 0.000000, 0.000000)
+ 165:     add r2.z, -r2.y, l(1.000000)
+ 166:     mul r0.xz, r2.xxzx, v1.zzwz
+ 167:     sample_indexable(texture2d)(float,float,float,float) r0.x, r0.xzxx, $DepthSampler.xyzw, $DepthSamplerSmp
+ 168:     mov o2.x, r0.x
+ 169:   else
+ 170:     mov o2.x, r0.y
+ 171:   endif
+ 172:   mov r0.x, l(0)
+ 173:   mov r1.x, l(1.000000)
+ 174: else
+ 175:   lt r1.y, l(0.500000), TemporalAAParams4.z
+ 176:   if_nz r1.y
+ 177:     mul r1.yw, r5.xxxz, CorrectHistoryViewParams.xxxy
+ 178:     sample_indexable(texture2d)(float,float,float,float) r2.z, r1.ywyy, $TemporalAAHistoryDepthSampler.yzxw, $TemporalAAHistoryDepthSamplerSmp
+ 179:     mul r1.yw, r3.xxxy, v1.zzzw
+ 180:     sample_indexable(texture2d)(float,float,float,float) r2.x, r1.ywyy, $DepthSampler.xyzw, $DepthSamplerSmp
+ 181:     add r1.y, -r2.x, r2.z
+ 182:     lt r1.w, TemporalAAParams1.y, abs(r1.y)
+ 183:     add r3.x, -r9.w, r2.z
+ 184:     min r1.y, abs(r1.y), abs(r3.x)
+ 185:     add r0.w, -r0.w, r2.z
+ 186:     min r0.w, abs(r0.w), r1.y
+ 187:     add r1.y, -r5.w, r2.z
+ 188:     min r0.w, r0.w, abs(r1.y)
+ 189:     add r1.y, -r8.y, r2.z
+ 190:     min r0.w, r0.w, abs(r1.y)
+ 191:     add r1.y, -r8.w, r2.z
+ 192:     min r0.w, r0.w, abs(r1.y)
+ 193:     add r1.y, -r4.y, r2.z
+ 194:     min r0.w, r0.w, abs(r1.y)
+ 195:     add r1.y, -r4.w, r2.z
+ 196:     min r0.w, r0.w, abs(r1.y)
+ 197:     add r1.y, -r3.w, r2.z
+ 198:     min r0.w, r0.w, abs(r1.y)
+ 199:     add r1.y, -r3.z, r2.z
+ 200:     min r0.w, r0.w, abs(r1.y)
+ 201:     ge r0.w, r0.w, TemporalAAParams1.y
+ 202:     and r0.w, r1.w, r0.w
+ 203:     and r1.x, r0.w, l(1.000000)
+ 204:     mov r2.yw, l(0.000000, 1.000000, 0.000000, 0.000000)
+ 205:     movc r0.xz, r0.wwww, r2.yyxy, r2.wwzw
+ 206:     mov o2.x, r0.z
+ 207:   else
+ 208:     mov o2.x, r0.y
+ 209:     mov r0.x, l(0)
+ 210:     mov r1.x, l(0)
+ 211:   endif
+ 212: endif
+ 213: mul r2.yz, v0.xxyx, ColorTextureSize.xxyx
+ 214: mad r3.xyzw, v0.xyxy, ColorTextureSize.xyxy, l(-1.000000, 0.000000, 0.000000, -1.000000)
+ 215: mad r4.xyzw, v0.xyxy, ColorTextureSize.xyxy, l(1.000000, 0.000000, 0.000000, 1.000000)
+ 216: mad r5.xyzw, v0.xyxy, ColorTextureSize.xyxy, l(-1.000000, -1.000000, 1.000000, -1.000000)
+ 217: mad r8.xyzw, v0.xyxy, ColorTextureSize.xyxy, l(-1.000000, 1.000000, 1.000000, 1.000000)
+ 218: lt r0.yz, l(0.000000, 0.500000, 0.500000, 0.000000), TemporalAAParams6.zzxz
+ 219: if_nz r0.y
+ 220:   mul r9.yz, r2.yyzy, v1.zzwz
+ 221:   sample_l(texture2d)(float,float,float,float) r12.xyz, r9.yzyy, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 222:   dp3 r13.x, l(0.250000, 0.500000, 0.250000, 0.000000), r12.xyzx
+ 223:   dp2 r13.y, l(0.500000, -0.500000, 0.000000, 0.000000), r12.xzxx
+ 224:   dp3 r13.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r12.xyzx
+ 225:   mad r0.y, r13.x, TemporalAAParams1.x, l(1.000000)
+ 226:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 227:   mov_sat r0.y, r0.y
+ 228:   mul r12.xyz, r0.yyyy, r13.xyzx
+ 229:   sample_l(texture2d)(float,float,float,float) r9.x, r9.yzyy, $DepthSampler.xyzw, $DepthSamplerSmp, l(0)
+ 230:   lt r0.w, r9.x, l(1000000.000000)
+ 231:   movc r9.xyz, r0.wwww, r9.xyzx, l(1000000.000000, 0.000000, 0.000000, 0.000000)
+ 232:   mul r14.xyzw, r3.xzwy, v1.zzww
+ 233:   sample_l(texture2d)(float,float,float,float) r15.xyz, r14.xwxx, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 234:   dp3 r16.x, l(0.250000, 0.500000, 0.250000, 0.000000), r15.xyzx
+ 235:   dp2 r16.y, l(0.500000, -0.500000, 0.000000, 0.000000), r15.xzxx
+ 236:   dp3 r16.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r15.xyzx
+ 237:   mad r0.w, r16.x, TemporalAAParams1.x, l(1.000000)
+ 238:   div r0.w, l(1.000000, 1.000000, 1.000000, 1.000000), r0.w
+ 239:   mov_sat r0.w, r0.w
+ 240:   mul r15.xyz, r0.wwww, r16.xyzx
+ 241:   mul r16.xyz, r15.xyzx, TemporalAAParams2.xxxx
+ 242:   mad r16.xyz, r12.xyzx, TemporalAAParams1.wwww, r16.xyzx
+ 243:   add r0.w, TemporalAAParams1.w, TemporalAAParams2.x
+ 244:   mad r13.xyz, r13.xyzx, r0.yyyy, r15.xyzx
+ 245:   mul r15.xyz, r15.xyzx, r15.xyzx
+ 246:   mad r12.xyz, r12.xyzx, r12.xyzx, r15.xyzx
+ 247:   sample_l(texture2d)(float,float,float,float) r15.x, r14.xwxx, $DepthSampler.xyzw, $DepthSamplerSmp, l(0)
+ 248:   lt r0.y, r15.x, r9.x
+ 249:   mov r15.yz, r14.xxwx
+ 250:   movc r9.xyz, r0.yyyy, r15.xyzx, r9.xyzx
+ 251:   sample_l(texture2d)(float,float,float,float) r15.xyz, r14.yzyy, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 252:   dp3 r17.x, l(0.250000, 0.500000, 0.250000, 0.000000), r15.xyzx
+ 253:   dp2 r17.y, l(0.500000, -0.500000, 0.000000, 0.000000), r15.xzxx
+ 254:   dp3 r17.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r15.xyzx
+ 255:   mad r0.y, r17.x, TemporalAAParams1.x, l(1.000000)
+ 256:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 257:   mov_sat r0.y, r0.y
+ 258:   mul r15.xyz, r0.yyyy, r17.xyzx
+ 259:   mad r16.xyz, r15.xyzx, TemporalAAParams2.yyyy, r16.xyzx
+ 260:   add r0.w, r0.w, TemporalAAParams2.y
+ 261:   mad r13.xyz, r17.xyzx, r0.yyyy, r13.xyzx
+ 262:   mad r12.xyz, r15.xyzx, r15.xyzx, r12.xyzx
+ 263:   sample_l(texture2d)(float,float,float,float) r14.x, r14.yzyy, $DepthSampler.xyzw, $DepthSamplerSmp, l(0)
+ 264:   lt r0.y, r14.x, r9.x
+ 265:   movc r9.xyz, r0.yyyy, r14.xyzx, r9.xyzx
+ 266:   mul r14.xyzw, r4.xzwy, v1.zzww
+ 267:   sample_l(texture2d)(float,float,float,float) r15.xyz, r14.xwxx, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 268:   dp3 r17.x, l(0.250000, 0.500000, 0.250000, 0.000000), r15.xyzx
+ 269:   dp2 r17.y, l(0.500000, -0.500000, 0.000000, 0.000000), r15.xzxx
+ 270:   dp3 r17.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r15.xyzx
+ 271:   mad r0.y, r17.x, TemporalAAParams1.x, l(1.000000)
+ 272:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 273:   mov_sat r0.y, r0.y
+ 274:   mul r15.xyz, r0.yyyy, r17.xyzx
+ 275:   mad r16.xyz, r15.xyzx, TemporalAAParams2.zzzz, r16.xyzx
+ 276:   add r0.w, r0.w, TemporalAAParams2.z
+ 277:   mad r13.xyz, r17.xyzx, r0.yyyy, r13.xyzx
+ 278:   mad r12.xyz, r15.xyzx, r15.xyzx, r12.xyzx
+ 279:   sample_l(texture2d)(float,float,float,float) r15.x, r14.xwxx, $DepthSampler.xyzw, $DepthSamplerSmp, l(0)
+ 280:   lt r0.y, r15.x, r9.x
+ 281:   mov r15.yz, r14.xxwx
+ 282:   movc r9.xyz, r0.yyyy, r15.xyzx, r9.xyzx
+ 283:   sample_l(texture2d)(float,float,float,float) r15.xyz, r14.yzyy, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 284:   dp3 r17.x, l(0.250000, 0.500000, 0.250000, 0.000000), r15.xyzx
+ 285:   dp2 r17.y, l(0.500000, -0.500000, 0.000000, 0.000000), r15.xzxx
+ 286:   dp3 r17.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r15.xyzx
+ 287:   mad r0.y, r17.x, TemporalAAParams1.x, l(1.000000)
+ 288:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 289:   mov_sat r0.y, r0.y
+ 290:   mul r15.xyz, r0.yyyy, r17.xyzx
+ 291:   mad r16.xyz, r15.xyzx, TemporalAAParams2.wwww, r16.xyzx
+ 292:   add r0.w, r0.w, TemporalAAParams2.w
+ 293:   mad r13.xyz, r17.xyzx, r0.yyyy, r13.xyzx
+ 294:   mad r12.xyz, r15.xyzx, r15.xyzx, r12.xyzx
+ 295:   sample_l(texture2d)(float,float,float,float) r14.x, r14.yzyy, $DepthSampler.xyzw, $DepthSamplerSmp, l(0)
+ 296:   lt r0.y, r14.x, r9.x
+ 297:   movc r9.xyz, r0.yyyy, r14.xyzx, r9.xyzx
+ 298:   mul r14.xyzw, r5.xzwy, v1.zzww
+ 299:   sample_l(texture2d)(float,float,float,float) r15.xyz, r14.xwxx, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 300:   dp3 r17.x, l(0.250000, 0.500000, 0.250000, 0.000000), r15.xyzx
+ 301:   dp2 r17.y, l(0.500000, -0.500000, 0.000000, 0.000000), r15.xzxx
+ 302:   dp3 r17.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r15.xyzx
+ 303:   mad r0.y, r17.x, TemporalAAParams1.x, l(1.000000)
+ 304:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 305:   mov_sat r0.y, r0.y
+ 306:   mul r15.xyz, r0.yyyy, r17.xyzx
+ 307:   mad r16.xyz, r15.xyzx, TemporalAAParams3.xxxx, r16.xyzx
+ 308:   add r0.w, r0.w, TemporalAAParams3.x
+ 309:   mad r13.xyz, r17.xyzx, r0.yyyy, r13.xyzx
+ 310:   mad r12.xyz, r15.xyzx, r15.xyzx, r12.xyzx
+ 311:   sample_l(texture2d)(float,float,float,float) r15.x, r14.xwxx, $DepthSampler.xyzw, $DepthSamplerSmp, l(0)
+ 312:   lt r0.y, r15.x, r9.x
+ 313:   mov r15.yz, r14.xxwx
+ 314:   movc r9.xyz, r0.yyyy, r15.xyzx, r9.xyzx
+ 315:   sample_l(texture2d)(float,float,float,float) r15.xyz, r14.yzyy, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 316:   dp3 r17.x, l(0.250000, 0.500000, 0.250000, 0.000000), r15.xyzx
+ 317:   dp2 r17.y, l(0.500000, -0.500000, 0.000000, 0.000000), r15.xzxx
+ 318:   dp3 r17.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r15.xyzx
+ 319:   mad r0.y, r17.x, TemporalAAParams1.x, l(1.000000)
+ 320:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 321:   mov_sat r0.y, r0.y
+ 322:   mul r15.xyz, r0.yyyy, r17.xyzx
+ 323:   mad r16.xyz, r15.xyzx, TemporalAAParams3.yyyy, r16.xyzx
+ 324:   add r0.w, r0.w, TemporalAAParams3.y
+ 325:   mad r13.xyz, r17.xyzx, r0.yyyy, r13.xyzx
+ 326:   mad r12.xyz, r15.xyzx, r15.xyzx, r12.xyzx
+ 327:   sample_l(texture2d)(float,float,float,float) r14.x, r14.yzyy, $DepthSampler.xyzw, $DepthSamplerSmp, l(0)
+ 328:   lt r0.y, r14.x, r9.x
+ 329:   movc r9.xyz, r0.yyyy, r14.xyzx, r9.xyzx
+ 330:   mul r14.xyzw, r8.xyzw, v1.zwzw
+ 331:   sample_l(texture2d)(float,float,float,float) r15.xyz, r14.xyxx, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 332:   dp3 r17.x, l(0.250000, 0.500000, 0.250000, 0.000000), r15.xyzx
+ 333:   dp2 r17.y, l(0.500000, -0.500000, 0.000000, 0.000000), r15.xzxx
+ 334:   dp3 r17.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r15.xyzx
+ 335:   mad r0.y, r17.x, TemporalAAParams1.x, l(1.000000)
+ 336:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 337:   mov_sat r0.y, r0.y
+ 338:   mul r15.xyz, r0.yyyy, r17.xyzx
+ 339:   mad r16.xyz, r15.xyzx, TemporalAAParams3.zzzz, r16.xyzx
+ 340:   add r0.w, r0.w, TemporalAAParams3.z
+ 341:   mad r13.xyz, r17.xyzx, r0.yyyy, r13.xyzx
+ 342:   mad r12.xyz, r15.xyzx, r15.xyzx, r12.xyzx
+ 343:   sample_l(texture2d)(float,float,float,float) r15.x, r14.xyxx, $DepthSampler.xyzw, $DepthSamplerSmp, l(0)
+ 344:   lt r0.y, r15.x, r9.x
+ 345:   mov r15.yz, r14.xxyx
+ 346:   movc r9.xyz, r0.yyyy, r15.xyzx, r9.xyzx
+ 347:   sample_l(texture2d)(float,float,float,float) r15.xyz, r14.zwzz, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 348:   dp3 r17.x, l(0.250000, 0.500000, 0.250000, 0.000000), r15.xyzx
+ 349:   dp2 r17.y, l(0.500000, -0.500000, 0.000000, 0.000000), r15.xzxx
+ 350:   dp3 r17.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r15.xyzx
+ 351:   mad r0.y, r17.x, TemporalAAParams1.x, l(1.000000)
+ 352:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 353:   mov_sat r0.y, r0.y
+ 354:   mul r15.xyz, r0.yyyy, r17.xyzx
+ 355:   mad r16.xyz, r15.xyzx, TemporalAAParams3.wwww, r16.xyzx
+ 356:   add r0.w, r0.w, TemporalAAParams3.w
+ 357:   mad r13.xyz, r17.xyzx, r0.yyyy, r13.xyzx
+ 358:   mad r12.xyz, r15.xyzx, r15.xyzx, r12.xyzx
+ 359:   sample_l(texture2d)(float,float,float,float) r0.y, r14.zwzz, $DepthSampler.yxzw, $DepthSamplerSmp, l(0)
+ 360:   lt r0.y, r0.y, r9.x
+ 361:   movc r1.yw, r0.yyyy, r14.zzzw, r9.yyyz
+ 362: else
+ 363:   mul r6.zw, r6.xxxy, r2.yyyz
+ 364:   sample_l(texture2d)(float,float,float,float) r9.xyz, r6.zwzz, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 365:   dp3 r14.x, l(0.250000, 0.500000, 0.250000, 0.000000), r9.xyzx
+ 366:   dp2 r14.y, l(0.500000, -0.500000, 0.000000, 0.000000), r9.xzxx
+ 367:   dp3 r14.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r9.xyzx
+ 368:   mad r0.y, r14.x, TemporalAAParams1.x, l(1.000000)
+ 369:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 370:   mov_sat r0.y, r0.y
+ 371:   mul r9.xyz, r0.yyyy, r14.xyzx
+ 372:   mul r3.xyzw, r6.xyxy, r3.xyzw
+ 373:   sample_l(texture2d)(float,float,float,float) r15.xyz, r3.xyxx, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 374:   dp3 r17.x, l(0.250000, 0.500000, 0.250000, 0.000000), r15.xyzx
+ 375:   dp2 r17.y, l(0.500000, -0.500000, 0.000000, 0.000000), r15.xzxx
+ 376:   dp3 r17.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r15.xyzx
+ 377:   mad r2.w, r17.x, TemporalAAParams1.x, l(1.000000)
+ 378:   div r2.w, l(1.000000, 1.000000, 1.000000, 1.000000), r2.w
+ 379:   mov_sat r2.w, r2.w
+ 380:   mul r15.xyz, r2.wwww, r17.xyzx
+ 381:   mul r17.xyz, r15.xyzx, TemporalAAParams2.xxxx
+ 382:   mad r17.xyz, r9.xyzx, TemporalAAParams1.wwww, r17.xyzx
+ 383:   add r2.w, TemporalAAParams1.w, TemporalAAParams2.x
+ 384:   mad r14.xyz, r14.xyzx, r0.yyyy, r15.xyzx
+ 385:   mul r15.xyz, r15.xyzx, r15.xyzx
+ 386:   mad r9.xyz, r9.xyzx, r9.xyzx, r15.xyzx
+ 387:   sample_l(texture2d)(float,float,float,float) r3.xyz, r3.zwzz, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 388:   dp3 r15.x, l(0.250000, 0.500000, 0.250000, 0.000000), r3.xyzx
+ 389:   dp2 r15.y, l(0.500000, -0.500000, 0.000000, 0.000000), r3.xzxx
+ 390:   dp3 r15.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r3.xyzx
+ 391:   mad r0.y, r15.x, TemporalAAParams1.x, l(1.000000)
+ 392:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 393:   mov_sat r0.y, r0.y
+ 394:   mul r3.xyz, r0.yyyy, r15.xyzx
+ 395:   mad r17.xyz, r3.xyzx, TemporalAAParams2.yyyy, r17.xyzx
+ 396:   add r2.w, r2.w, TemporalAAParams2.y
+ 397:   mad r14.xyz, r15.xyzx, r0.yyyy, r14.xyzx
+ 398:   mad r3.xyz, r3.xyzx, r3.xyzx, r9.xyzx
+ 399:   mul r4.xyzw, r6.xyxy, r4.xyzw
+ 400:   sample_l(texture2d)(float,float,float,float) r9.xyz, r4.xyxx, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 401:   dp3 r15.x, l(0.250000, 0.500000, 0.250000, 0.000000), r9.xyzx
+ 402:   dp2 r15.y, l(0.500000, -0.500000, 0.000000, 0.000000), r9.xzxx
+ 403:   dp3 r15.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r9.xyzx
+ 404:   mad r0.y, r15.x, TemporalAAParams1.x, l(1.000000)
+ 405:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 406:   mov_sat r0.y, r0.y
+ 407:   mul r9.xyz, r0.yyyy, r15.xyzx
+ 408:   mad r17.xyz, r9.xyzx, TemporalAAParams2.zzzz, r17.xyzx
+ 409:   add r2.w, r2.w, TemporalAAParams2.z
+ 410:   mad r14.xyz, r15.xyzx, r0.yyyy, r14.xyzx
+ 411:   mad r3.xyz, r9.xyzx, r9.xyzx, r3.xyzx
+ 412:   sample_l(texture2d)(float,float,float,float) r4.xyz, r4.zwzz, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 413:   dp3 r9.x, l(0.250000, 0.500000, 0.250000, 0.000000), r4.xyzx
+ 414:   dp2 r9.y, l(0.500000, -0.500000, 0.000000, 0.000000), r4.xzxx
+ 415:   dp3 r9.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r4.xyzx
+ 416:   mad r0.y, r9.x, TemporalAAParams1.x, l(1.000000)
+ 417:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 418:   mov_sat r0.y, r0.y
+ 419:   mul r4.xyz, r0.yyyy, r9.xyzx
+ 420:   mad r15.xyz, r4.xyzx, TemporalAAParams2.wwww, r17.xyzx
+ 421:   add r2.w, r2.w, TemporalAAParams2.w
+ 422:   mad r9.xyz, r9.xyzx, r0.yyyy, r14.xyzx
+ 423:   mad r3.xyz, r4.xyzx, r4.xyzx, r3.xyzx
+ 424:   mul r4.xyzw, r6.xyxy, r5.xyzw
+ 425:   sample_l(texture2d)(float,float,float,float) r5.xyz, r4.xyxx, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 426:   dp3 r14.x, l(0.250000, 0.500000, 0.250000, 0.000000), r5.xyzx
+ 427:   dp2 r14.y, l(0.500000, -0.500000, 0.000000, 0.000000), r5.xzxx
+ 428:   dp3 r14.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r5.xyzx
+ 429:   mad r0.y, r14.x, TemporalAAParams1.x, l(1.000000)
+ 430:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 431:   mov_sat r0.y, r0.y
+ 432:   mul r5.xyz, r0.yyyy, r14.xyzx
+ 433:   mad r15.xyz, r5.xyzx, TemporalAAParams3.xxxx, r15.xyzx
+ 434:   add r2.w, r2.w, TemporalAAParams3.x
+ 435:   mad r9.xyz, r14.xyzx, r0.yyyy, r9.xyzx
+ 436:   mad r3.xyz, r5.xyzx, r5.xyzx, r3.xyzx
+ 437:   sample_l(texture2d)(float,float,float,float) r4.xyz, r4.zwzz, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 438:   dp3 r5.x, l(0.250000, 0.500000, 0.250000, 0.000000), r4.xyzx
+ 439:   dp2 r5.y, l(0.500000, -0.500000, 0.000000, 0.000000), r4.xzxx
+ 440:   dp3 r5.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r4.xyzx
+ 441:   mad r0.y, r5.x, TemporalAAParams1.x, l(1.000000)
+ 442:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 443:   mov_sat r0.y, r0.y
+ 444:   mul r4.xyz, r0.yyyy, r5.xyzx
+ 445:   mad r14.xyz, r4.xyzx, TemporalAAParams3.yyyy, r15.xyzx
+ 446:   add r2.w, r2.w, TemporalAAParams3.y
+ 447:   mad r5.xyz, r5.xyzx, r0.yyyy, r9.xyzx
+ 448:   mad r3.xyz, r4.xyzx, r4.xyzx, r3.xyzx
+ 449:   mul r4.xyzw, r6.xyxy, r8.xyzw
+ 450:   sample_l(texture2d)(float,float,float,float) r8.xyz, r4.xyxx, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 451:   dp3 r9.x, l(0.250000, 0.500000, 0.250000, 0.000000), r8.xyzx
+ 452:   dp2 r9.y, l(0.500000, -0.500000, 0.000000, 0.000000), r8.xzxx
+ 453:   dp3 r9.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r8.xyzx
+ 454:   mad r0.y, r9.x, TemporalAAParams1.x, l(1.000000)
+ 455:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 456:   mov_sat r0.y, r0.y
+ 457:   mul r8.xyz, r0.yyyy, r9.xyzx
+ 458:   mad r14.xyz, r8.xyzx, TemporalAAParams3.zzzz, r14.xyzx
+ 459:   add r2.w, r2.w, TemporalAAParams3.z
+ 460:   mad r5.xyz, r9.xyzx, r0.yyyy, r5.xyzx
+ 461:   mad r3.xyz, r8.xyzx, r8.xyzx, r3.xyzx
+ 462:   sample_l(texture2d)(float,float,float,float) r4.xyz, r4.zwzz, $ColorSampler.xyzw, $ColorSamplerSmp, l(0)
+ 463:   dp3 r8.x, l(0.250000, 0.500000, 0.250000, 0.000000), r4.xyzx
+ 464:   dp2 r8.y, l(0.500000, -0.500000, 0.000000, 0.000000), r4.xzxx
+ 465:   dp3 r8.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r4.xyzx
+ 466:   mad r0.y, r8.x, TemporalAAParams1.x, l(1.000000)
+ 467:   div r0.y, l(1.000000, 1.000000, 1.000000, 1.000000), r0.y
+ 468:   mov_sat r0.y, r0.y
+ 469:   mul r4.xyz, r0.yyyy, r8.xyzx
+ 470:   mad r16.xyz, r4.xyzx, TemporalAAParams3.wwww, r14.xyzx
+ 471:   add r0.w, r2.w, TemporalAAParams3.w
+ 472:   mad r13.xyz, r8.xyzx, r0.yyyy, r5.xyzx
+ 473:   mad r12.xyz, r4.xyzx, r4.xyzx, r3.xyzx
+ 474:   mad r3.xyzw, v0.xxyy, ColorTextureSize.xxyy, l(2.000000, -2.000000, 2.000000, -2.000000)
+ 475:   mad r4.xyzw, v0.xyxy, ColorTextureSize.xyxy, l(2.000000, 2.000000, -2.000000, -2.000000)
+ 476:   sample_indexable(texture2d)(float,float,float,float) r2.x, r6.zwzz, $DepthSampler.xyzw, $DepthSamplerSmp
+ 477:   mul r5.xyzw, r6.xyxy, r3.xwyz
+ 478:   sample_indexable(texture2d)(float,float,float,float) r8.x, r5.xyxx, $DepthSampler.xyzw, $DepthSamplerSmp
+ 479:   sample_indexable(texture2d)(float,float,float,float) r0.y, r5.zwzz, $DepthSampler.yxzw, $DepthSamplerSmp
+ 480:   mul r5.xyzw, r6.xyxy, r4.xyzw
+ 481:   sample_indexable(texture2d)(float,float,float,float) r9.x, r5.xyxx, $DepthSampler.xyzw, $DepthSamplerSmp
+ 482:   sample_indexable(texture2d)(float,float,float,float) r2.w, r5.zwzz, $DepthSampler.yzwx, $DepthSamplerSmp
+ 483:   lt r5.x, r8.x, r2.x
+ 484:   mov r8.yz, r3.xxwx
+ 485:   movc r2.xyz, r5.xxxx, r8.xyzx, r2.xyzx
+ 486:   lt r3.w, r0.y, r2.x
+ 487:   mov r3.x, r0.y
+ 488:   movc r2.xyz, r3.wwww, r3.xyzx, r2.xyzx
+ 489:   lt r0.y, r9.x, r2.x
+ 490:   mov r9.yz, r4.xxyx
+ 491:   movc r2.xyz, r0.yyyy, r9.xyzx, r2.xyzx
+ 492:   lt r0.y, r2.w, r2.x
+ 493:   movc r2.xy, r0.yyyy, r4.zwzz, r2.yzyy
+ 494:   mul r1.yw, r6.xxxy, r2.xxxy
+ 495: endif
+ 496: mul r2.xyz, r13.xyzx, l(0.111111, 0.111111, 0.111111, 0.000000)
+ 497: log r3.xyz, r2.xyzx
+ 498: mul r3.xyz, r3.xyzx, TemporalAAParams6.yyyy
+ 499: exp r3.xyz, r3.xyzx
+ 500: movc r2.xyz, r0.zzzz, r3.xyzx, r2.xyzx
+ 501: mul r3.xyz, r2.xyzx, r2.xyzx
+ 502: mad r3.xyz, r12.xyzx, l(0.111111, 0.111111, 0.111111, 0.000000), -r3.xyzx
+ 503: max r3.xyz, r3.xyzx, l(0, 0, 0, 0)
+ 504: sqrt r3.xyz, r3.xyzx
+ 505: mad r4.xyz, -r3.xyzx, TemporalAAParams0.yyyy, r2.xyzx
+ 506: mad r2.yzw, r3.xxyz, TemporalAAParams0.yyyy, r2.xxyz
+ 507: add r3.xyzw, -r4.xxyz, r2.yyzw
+ 508: div r0.yzw, r16.xxyz, r0.wwww
+ 509: sample_indexable(texture2d)(float,float,float,float) r4.w, r1.ywyy, $DepthSampler.yzwx, $DepthSamplerSmp
+ 510: div r5.xy, r1.ywyy, v1.zwzz
+ 511: add r5.z, -r5.y, l(1.000000)
+ 512: mad r5.xy, r5.xzxx, l(2.000000, 2.000000, 0.000000, 0.000000), wCameraProjJitter.xyxx
+ 513: add r5.xy, r5.xyxx, l(-1.000000, -1.000000, 0.000000, 0.000000)
+ 514: mul r5.x, r5.x, wCameraRightVector.w
+ 515: mul r5.y, r5.y, wCameraUpVector.w
+ 516: mad r5.xzw, r5.xxxx, wCameraRightVector.xxyz, wCameraFrontVector.xxyz
+ 517: mad r5.xyz, r5.yyyy, wCameraUpVector.xyzx, r5.xzwx
+ 518: mad r5.xyz, r5.xyzx, r4.wwww, wCameraPosition.xyzx
+ 519: mov r5.w, l(1.000000)
+ 520: dp4 r7.x, r7.xyzw, r5.xyzw
+ 521: dp4 r7.y, r10.xyzw, r5.xyzw
+ 522: dp4 r4.w, r11.xyzw, r5.xyzw
+ 523: div r5.xy, r7.xyxx, r4.wwww
+ 524: mad r5.xy, r5.xyxx, l(0.500000, 0.500000, 0.000000, 0.000000), l(0.500000, 0.500000, 0.000000, 0.000000)
+ 525: add r5.z, -r5.y, l(1.000000)
+ 526: mad r1.yw, r5.xxxz, v1.zzzw, -r1.yyyw
+ 527: mad r1.yw, v1.xxxy, CorrectHistoryViewParams.xxxy, r1.yyyw
+ 528: mad r5.xy, r1.ywyy, ColorTextureSize.xyxx, l(-0.500000, -0.500000, 0.000000, 0.000000)
+ 529: round_ni r5.xy, r5.xyxx
+ 530: add r7.xyzw, r5.xyxy, l(0.500000, 0.500000, -0.500000, -0.500000)
+ 531: mad r5.zw, r1.yyyw, ColorTextureSize.xxxy, -r7.xxxy
+ 532: add r4.w, TemporalAAParams0.w, TemporalAAParams0.w
+ 533: mad r6.zw, -TemporalAAParams0.wwww, r5.wwwz, r4.wwww
+ 534: mad r6.zw, r5.wwwz, r6.zzzw, -TemporalAAParams0.wwww
+ 535: mul r6.zw, r5.wwwz, r6.zzzw
+ 536: mul r8.xy, r5.zwzz, r5.zwzz
+ 537: add r4.w, TemporalAAParams0.w, l(-3.000000)
+ 538: add r8.z, -TemporalAAParams0.w, l(2.000000)
+ 539: mad r9.xy, r8.zzzz, r5.wzww, r4.wwww
+ 540: mad r9.xy, r8.yxyy, r9.xyxx, l(1.000000, 1.000000, 0.000000, 0.000000)
+ 541: mad r4.w, -TemporalAAParams0.w, l(2.000000), l(3.000000)
+ 542: mad r8.zw, -r8.zzzz, r5.zzzw, r4.wwww
+ 543: mad r8.zw, r5.zzzw, r8.zzzw, TemporalAAParams0.wwww
+ 544: mul r9.zw, r5.zzzw, r8.zzzw
+ 545: mad r10.xy, TemporalAAParams0.wwww, r5.zwzz, -TemporalAAParams0.wwww
+ 546: mul r8.xy, r8.xyxx, r10.xyxx
+ 547: mad r5.zw, r5.wwwz, r8.wwwz, r9.xxxy
+ 548: mul r10.zw, r6.xxxy, r7.zzzw
+ 549: add r5.xy, r5.xyxx, l(2.500000, 2.500000, 0.000000, 0.000000)
+ 550: mul r11.xy, r6.xyxx, r5.xyxx
+ 551: div r5.xy, r9.zwzz, r5.wzww
+ 552: add r5.xy, r5.xyxx, r7.xyxx
+ 553: mul r10.xy, r6.xyxx, r5.xyxx
+ 554: mul r5.xy, r6.zwzz, r5.wzww
+ 555: mul r4.w, r5.z, r5.w
+ 556: mul r6.xy, r5.zwzz, r8.xyxx
+ 557: add r6.z, r5.y, r5.x
+ 558: mad r6.z, r5.w, r5.z, r6.z
+ 559: mad r5.z, r8.x, r5.z, r6.z
+ 560: mad r5.z, r8.y, r5.w, r5.z
+ 561: sample_indexable(texture2d)(float,float,float,float) r7.xyz, r10.xwxx, $ColorHistorySampler.xyzw, $ColorHistorySamplerSmp
+ 562: dp3 r8.x, l(0.250000, 0.500000, 0.250000, 0.000000), r7.xyzx
+ 563: dp2 r8.y, l(0.500000, -0.500000, 0.000000, 0.000000), r7.xzxx
+ 564: dp3 r8.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r7.xyzx
+ 565: sample_indexable(texture2d)(float,float,float,float) r7.xyz, r10.zyzz, $ColorHistorySampler.xyzw, $ColorHistorySamplerSmp
+ 566: dp3 r9.x, l(0.250000, 0.500000, 0.250000, 0.000000), r7.xyzx
+ 567: dp2 r9.y, l(0.500000, -0.500000, 0.000000, 0.000000), r7.xzxx
+ 568: dp3 r9.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r7.xyzx
+ 569: sample_indexable(texture2d)(float,float,float,float) r7.xyz, r10.xyxx, $ColorHistorySampler.xyzw, $ColorHistorySamplerSmp
+ 570: dp3 r12.x, l(0.250000, 0.500000, 0.250000, 0.000000), r7.xyzx
+ 571: dp2 r12.y, l(0.500000, -0.500000, 0.000000, 0.000000), r7.xzxx
+ 572: dp3 r12.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r7.xyzx
+ 573: mov r11.zw, r10.yyyx
+ 574: sample_indexable(texture2d)(float,float,float,float) r7.xyz, r11.xzxx, $ColorHistorySampler.xyzw, $ColorHistorySamplerSmp
+ 575: dp3 r10.x, l(0.250000, 0.500000, 0.250000, 0.000000), r7.xyzx
+ 576: dp2 r10.y, l(0.500000, -0.500000, 0.000000, 0.000000), r7.xzxx
+ 577: dp3 r10.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r7.xyzx
+ 578: sample_indexable(texture2d)(float,float,float,float) r7.xyz, r11.wyww, $ColorHistorySampler.xyzw, $ColorHistorySamplerSmp
+ 579: dp3 r11.x, l(0.250000, 0.500000, 0.250000, 0.000000), r7.xyzx
+ 580: dp2 r11.y, l(0.500000, -0.500000, 0.000000, 0.000000), r7.xzxx
+ 581: dp3 r11.z, l(-0.250000, 0.500000, -0.250000, 0.000000), r7.xyzx
+ 582: mul r7.xyz, r5.yyyy, r9.xyzx
+ 583: mad r5.xyw, r8.xyxz, r5.xxxx, r7.xyxz
+ 584: mad r5.xyw, r12.xyxz, r4.wwww, r5.xyxw
+ 585: mad r5.xyw, r10.xyxz, r6.xxxx, r5.xyxw
+ 586: mad r5.xyw, r11.xyxz, r6.yyyy, r5.xyxw
+ 587: div r5.xyz, r5.xywx, r5.zzzz
+ 588: mad r4.w, r5.x, TemporalAAParams1.x, l(1.000000)
+ 589: div r4.w, l(1.000000, 1.000000, 1.000000, 1.000000), r4.w
+ 590: mov_sat r4.w, r4.w
+ 591: mul r6.xyz, r4.wwww, r5.xyzx
+ 592: mad r5.w, r8.x, TemporalAAParams1.x, l(1.000000)
+ 593: div r5.w, l(1.000000, 1.000000, 1.000000, 1.000000), r5.w
+ 594: mov_sat r5.w, r5.w
+ 595: mul r6.w, r5.w, r8.x
+ 596: mad r7.x, r9.x, TemporalAAParams1.x, l(1.000000)
+ 597: div r7.x, l(1.000000, 1.000000, 1.000000, 1.000000), r7.x
+ 598: mov_sat r7.x, r7.x
+ 599: mul r7.x, r7.x, r9.x
+ 600: mad r7.y, r12.x, TemporalAAParams1.x, l(1.000000)
+ 601: div r7.y, l(1.000000, 1.000000, 1.000000, 1.000000), r7.y
+ 602: mov_sat r7.y, r7.y
+ 603: mul r7.z, r7.y, r12.x
+ 604: mad r7.w, r10.x, TemporalAAParams1.x, l(1.000000)
+ 605: div r7.w, l(1.000000, 1.000000, 1.000000, 1.000000), r7.w
+ 606: mov_sat r7.w, r7.w
+ 607: mul r8.y, r7.w, r10.x
+ 608: mad r8.z, r11.x, TemporalAAParams1.x, l(1.000000)
+ 609: div r8.z, l(1.000000, 1.000000, 1.000000, 1.000000), r8.z
+ 610: mov_sat r8.z, r8.z
+ 611: mul r8.w, r8.z, r11.x
+ 612: min r9.x, r6.w, r7.x
+ 613: min r9.y, r7.z, r8.y
+ 614: min r9.x, r9.y, r9.x
+ 615: min r9.x, r8.w, r9.x
+ 616: max r6.w, r6.w, r7.x
+ 617: max r7.z, r7.z, r8.y
+ 618: max r6.w, r6.w, r7.z
+ 619: max r6.w, r8.w, r6.w
+ 620: mad r5.w, r8.x, r5.w, r7.x
+ 621: mad r5.w, r12.x, r7.y, r5.w
+ 622: mad r5.w, r10.x, r7.w, r5.w
+ 623: mad r5.w, r11.x, r8.z, r5.w
+ 624: mul r5.w, r5.w, l(0.200000)
+ 625: add r6.w, -r9.x, r6.w
+ 626: add r7.x, -TemporalAAParams0.z, TemporalAAParams4.x
+ 627: mad r1.x, r1.x, r7.x, TemporalAAParams0.z
+ 628: lt r7.x, l(0.500000), TemporalAAParams0.x
+ 629: ult r1.z, r1.z, l(4)
+ 630: and r1.z, r1.z, r7.x
+ 631: max r6.w, r6.w, l(0.050000)
+ 632: div r3.x, r3.x, r6.w
+ 633: max r5.w, r5.w, l(0.050000)
+ 634: div r2.x, r2.x, r5.w
+ 635: div r2.x, r3.x, r2.x
+ 636: add_sat r2.x, r2.x, -TemporalAAParams0.y
+ 637: mad r3.x, r2.x, l(-2.000000), l(3.000000)
+ 638: mul r2.x, r2.x, r2.x
+ 639: mad r2.x, -r3.x, r2.x, l(1.000000)
+ 640: mul r2.x, r1.x, r2.x
+ 641: movc r1.x, r1.z, r2.x, r1.x
+ 642: ge r7.xy, r1.ywyy, v1.zwzz
+ 643: ge r1.yz, l(0, 0, 0, 0), r1.yywy
+ 644: or r1.y, r1.y, r7.x
+ 645: or r1.y, r7.y, r1.y
+ 646: or r1.y, r1.z, r1.y
+ 647: movc r1.x, r1.y, l(1.000000), r1.x
+ 648: add r1.x, r1.x, TemporalAAParams5.y
+ 649: min r1.x, r1.x, l(1.000000)
+ 650: add r1.yzw, r4.xxyz, r2.yyzw
+ 651: mul r7.xyz, r1.yzwy, l(0.500000, 0.500000, 0.500000, 0.000000)
+ 652: mad r3.xyz, r3.yzwy, l(0.500000, 0.500000, 0.500000, 0.000000), l(0.000000, 0.000000, 0.000000, 0.000000)
+ 653: mad r7.xyz, r5.xyzx, r4.wwww, -r7.xyzx
+ 654: div r3.xyz, r7.xyzx, r3.xyzx
+ 655: max r2.x, abs(r3.z), abs(r3.y)
+ 656: max r2.x, r2.x, abs(r3.x)
+ 657: lt r3.x, l(1.000000), r2.x
+ 658: div r3.yzw, r7.xxyz, r2.xxxx
+ 659: mad r3.yzw, r1.yyzw, l(0.000000, 0.500000, 0.500000, 0.500000), r3.yyzw
+ 660: movc r3.xyz, r3.xxxx, r3.yzwy, r6.xyzx
+ 661: lt r8.xyz, l(1.500000, 0.500000, 0.500000, 0.000000), TemporalAAParams4.yywy
+ 662: mad r1.yzw, -r1.yyzw, l(0.000000, 0.500000, 0.500000, 0.500000), r2.yyzw
+ 663: mad r5.xyz, -r5.xyzx, r4.wwww, r0.yzwy
+ 664: div r9.xyz, l(1.000000, 1.000000, 1.000000, 1.000000), r5.xyzx
+ 665: add r10.xyz, -r7.xyzx, r1.yzwy
+ 666: mul r10.xyz, r9.xyzx, r10.xyzx
+ 667: add r1.yzw, -r7.xxyz, -r1.yyzw
+ 668: mul r1.yzw, r9.xxyz, r1.yyzw
+ 669: min r1.yzw, r1.yyzw, r10.xxyz
+ 670: max r1.y, r1.z, r1.y
+ 671: max_sat r1.y, r1.w, r1.y
+ 672: mad r1.yzw, r1.yyyy, r5.xxyz, r6.xxyz
+ 673: min r2.xyz, r2.yzwy, r6.xyzx
+ 674: max r2.xyz, r2.xyzx, r4.xyzx
+ 675: movc r1.yzw, r8.yyyy, r1.yyzw, r2.xxyz
+ 676: movc r1.yzw, r8.xxxx, r3.xxyz, r1.yyzw
+ 677: max r1.x, r1.x, l(0.005000)
+ 678: add r0.yzw, r0.yyzw, -r1.yyzw
+ 679: mad r0.yzw, r1.xxxx, r0.yyzw, r1.yyzw
+ 680: mad r1.x, -r0.y, TemporalAAParams1.x, l(1.000000)
+ 681: div r1.x, l(1.000000, 1.000000, 1.000000, 1.000000), r1.x
+ 682: mul r0.yzw, r0.yyzw, r1.xxxx
+ 683: dp3 r1.x, l(1.000000, 1.000000, -1.000000, 0.000000), r0.yzwy
+ 684: dp2 r1.y, l(1.000000, 1.000000, 0.000000, 0.000000), r0.ywyy
+ 685: dp3 r1.z, l(1.000000, -1.000000, -1.000000, 0.000000), r0.yzwy
+ 686: mov r1.w, l(1.000000)
+ 687: max r1.xyzw, r1.xyzw, l(0, 0, 0, 0)
+ 688: lt r0.x, l(0.500000), r0.x
+ 689: movc r0.xyzw, r0.xxxx, l(1.000000, 0.000000, 0.000000, 1.000000), r1.xyzw
+ 690: movc r0.xyzw, r8.zzzz, r0.xyzw, r1.xyzw
+ 691: mov o0.xyzw, r0.xyzw
+ 692: mov o1.xyzw, r0.xyzw
+ 693: ret

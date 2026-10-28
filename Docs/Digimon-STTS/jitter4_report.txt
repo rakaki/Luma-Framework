@@ -1,0 +1,53 @@
+
+######## A
+TAA pass candidate: event 74777 outputs=['R11G11B10_FLOAT', 'R16G16B16A16_TYPELESS', 'R32_TYPELESS']
+PS entry: main
+  cb '$Params' vars=18
+     'DiffuseColor' off=0
+     'wCameraPosition' off=16
+     'wCameraRightVector' off=32
+     'wCameraUpVector' off=48
+     'wCameraFrontVector' off=64
+     'wCameraProjJitter' off=80
+     'ColorTextureSize' off=96
+     'TemporalAAParams0' off=112
+     'TemporalAAParams1' off=128
+     'TemporalAAParams2' off=144
+     'TemporalAAParams3' off=160
+     'TemporalAAParams4' off=176
+     'TemporalAAParams5' off=192
+     'TemporalAAParams6' off=208
+     'CorrectHistoryViewParams' off=224
+     'TemporalAAPrevViewProj' off=240
+     'TemporalAADepthViewProj' off=304
+     'wCameraViewProj' off=368
+  cbuf0: 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  disassembly -> taa_ps_A.txt (36484 chars)
+
+######## B
+TAA pass candidate: event 74783 outputs=['R11G11B10_FLOAT', 'R16G16B16A16_TYPELESS', 'R32_TYPELESS']
+PS entry: main
+  cb '$Params' vars=18
+     'DiffuseColor' off=0
+     'wCameraPosition' off=16
+     'wCameraRightVector' off=32
+     'wCameraUpVector' off=48
+     'wCameraFrontVector' off=64
+     'wCameraProjJitter' off=80
+     'ColorTextureSize' off=96
+     'TemporalAAParams0' off=112
+     'TemporalAAParams1' off=128
+     'TemporalAAParams2' off=144
+     'TemporalAAParams3' off=160
+     'TemporalAAParams4' off=176
+     'TemporalAAParams5' off=192
+     'TemporalAAParams6' off=208
+     'CorrectHistoryViewParams' off=224
+     'TemporalAAPrevViewProj' off=240
+     'TemporalAADepthViewProj' off=304
+     'wCameraViewProj' off=368
+  cbuf0: 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  disassembly -> taa_ps_B.txt (36484 chars)
+
+=== TAA PS CBUFFER DIFF ===
+cbuf0 maxdiff=0 differing=0/64

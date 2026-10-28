@@ -1,0 +1,40 @@
+capture: C:\Users\da7\AppData\Local\Temp\RenderDoc\Digimon Story Time Stranger_2026.10.26_13.37.37_frame2305.rdc
+OpenFile: <Result: 'Success'>
+replay support: ReplaySupport.Supported
+OpenCapture: <Result: 'Success'> ctl=<Swig Object of type 'IReplayController *' at 0x00000243C02288B0>
+
+=== OUTPUTS @ 74777 ===
+  slot0 2353 R11G11B10_FLOAT          2560x1440
+  slot1 78442 R16G16B16A16_TYPELESS    2560x1440
+  slot2 78447 R32_TYPELESS             2560x1440
+
+=== PS INPUTS @ 74777 ===
+  2258 R11G11B10_FLOAT          2560x1440
+  2739 R32_TYPELESS             2560x1440
+  78370 R16G16B16A16_TYPELESS    2560x1440
+  78375 R32_TYPELESS             2560x1440
+  2717 R8G8_UINT                2560x1440
+inputs = [2258, 2739, 78370, 78375, 2717]
+
+=== TEXTURE CONTENT STATS ===
+
+-- 2258 R11G11B10_FLOAT          2560x1440
+   fmt=R11G11B10_FLOAT comps=3 type=CompType.Float GetTextureData ERR TypeError("in method 'ReplayController_GetTextureData', argument 2 of type 'ResourceId'")
+
+-- 2739 R32_TYPELESS             2560x1440
+   fmt=R32_TYPELESS comps=1 type=CompType.Typeless GetTextureData ERR TypeError("in method 'ReplayController_GetTextureData', argument 2 of type 'ResourceId'")
+
+-- 78370 R16G16B16A16_TYPELESS    2560x1440
+   fmt=R16G16B16A16_TYPELESS comps=4 type=CompType.Typeless GetTextureData ERR TypeError("in method 'ReplayController_GetTextureData', argument 2 of type 'ResourceId'")
+
+-- 78375 R32_TYPELESS             2560x1440
+   fmt=R32_TYPELESS comps=1 type=CompType.Typeless GetTextureData ERR TypeError("in method 'ReplayController_GetTextureData', argument 2 of type 'ResourceId'")
+
+-- 2717 R8G8_UINT                2560x1440
+   fmt=R8G8_UINT comps=2 type=CompType.UInt GetTextureData ERR TypeError("in method 'ReplayController_GetTextureData', argument 2 of type 'ResourceId'")
+
+-- 78370 R16G16B16A16_TYPELESS    2560x1440
+   fmt=R16G16B16A16_TYPELESS comps=4 type=CompType.Typeless GetTextureData ERR TypeError("in method 'ReplayController_GetTextureData', argument 2 of type 'ResourceId'")
+
+-- 78375 R32_TYPELESS             2560x1440
+   fmt=R32_TYPELESS comps=1 type=CompType.Typeless GetTextureData ERR TypeError("in method 'ReplayController_GetTextureData', argument 2 of type 'ResourceId'")

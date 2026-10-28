@@ -1,0 +1,113 @@
+replay <Result: 'Success'>
+draws=4955
+sampled events=1161  distinct matched vars=103
+
+=== VARIABLES MATCHING resol/rate/scale/screen/size ===
+  ColorTextureSize                           cb=$Params      off=96    PS  shader=748 ev=74777
+  ScaleSet1                                  cb=Constants    off=72    VS  shader=72608 ev=13970
+  ScreenSize                                 cb=$Params      off=16272 PS  shader=53064 ev=72814
+  UVScaleYUV                                 cb=$Params      off=4     PS  shader=3049 ev=31
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=72093 ev=56055
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72143 ev=56183
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=72163 ev=56313
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72219 ev=56413
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=72243 ev=56503
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72385 ev=56657
+  WorldShadowSideBiasScale                   cb=$Params      off=19264 PS  shader=72407 ev=56785
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72357 ev=56817
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72389 ev=56889
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72495 ev=57554
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72521 ev=57648
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=72517 ev=57822
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=72421 ev=57952
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=72113 ev=58152
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72781 ev=58224
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=72413 ev=59358
+  WorldShadowSideBiasScale                   cb=$Params      off=19280 PS  shader=72863 ev=60232
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72723 ev=60292
+  WorldShadowSideBiasScale                   cb=$Params      off=19264 PS  shader=73105 ev=60334
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=75765 ev=60615
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=75933 ev=60865
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=75990 ev=61213
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=76111 ev=61793
+  WorldShadowSideBiasScale                   cb=$Params      off=19280 PS  shader=77372 ev=62459
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=76570 ev=62628
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=76732 ev=62976
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=76821 ev=63107
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=76649 ev=63438
+  WorldShadowSideBiasScale                   cb=$Params      off=18576 PS  shader=76628 ev=63780
+  WorldShadowSideBiasScale                   cb=$Params      off=19264 PS  shader=76572 ev=63947
+  WorldShadowSideBiasScale                   cb=$Params      off=19232 PS  shader=75925 ev=64118
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72137 ev=64431
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72611 ev=64627
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=72321 ev=64680
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=76034 ev=65566
+  WorldShadowSideBiasScale                   cb=$Params      off=19248 PS  shader=76785 ev=66003
+  WorldShadowSideBiasScale                   cb=$Params      off=19552 PS  shader=72465 ev=73828
+  WorldShadowSideBiasScale                   cb=$Params      off=19536 PS  shader=72693 ev=73981
+  WorldShadowSideBiasScale                   cb=$Params      off=19536 PS  shader=76254 ev=74047
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=72093 ev=56055
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72143 ev=56183
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=72163 ev=56313
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72219 ev=56413
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=72243 ev=56503
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72385 ev=56657
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19248 PS  shader=72407 ev=56785
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72357 ev=56817
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72389 ev=56889
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72495 ev=57554
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72521 ev=57648
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=72517 ev=57822
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=72421 ev=57952
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=72113 ev=58152
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72781 ev=58224
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=72413 ev=59358
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19264 PS  shader=72863 ev=60232
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72723 ev=60292
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19248 PS  shader=73105 ev=60334
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=75765 ev=60615
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=75933 ev=60865
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=75990 ev=61213
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=76111 ev=61793
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19264 PS  shader=77372 ev=62459
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=76570 ev=62628
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=76732 ev=62976
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=76821 ev=63107
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=76649 ev=63438
+  WorldShadowSlopeScaledBias                 cb=$Params      off=18560 PS  shader=76628 ev=63780
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19248 PS  shader=76572 ev=63947
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19216 PS  shader=75925 ev=64118
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72137 ev=64431
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72611 ev=64627
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=72321 ev=64680
+  WorldShadowSlopeScaledBias                 cb=$Params      off=96    PS  shader=75927 ev=65336
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=76034 ev=65566
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19232 PS  shader=76785 ev=66003
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=54951 ev=66462
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=51793 ev=66803
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=54857 ev=67163
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=51716 ev=67287
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=55766 ev=67417
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=52656 ev=67647
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16336 PS  shader=55661 ev=67754
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=55948 ev=67899
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=55603 ev=68164
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=51444 ev=68305
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=52821 ev=68429
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=55007 ev=68896
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=56713 ev=69090
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=56699 ev=69225
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16320 PS  shader=56767 ev=71860
+  WorldShadowSlopeScaledBias                 cb=$Params      off=16336 PS  shader=55841 ev=72463
+  WorldShadowSlopeScaledBias                 cb=$Params      off=368   PS  shader=54921 ev=73287
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19536 PS  shader=72465 ev=73828
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19520 PS  shader=72693 ev=73981
+  WorldShadowSlopeScaledBias                 cb=$Params      off=19520 PS  shader=76254 ev=74047
+  bloomScale                                 cb=$Params      off=0     PS  shader=241 ev=74993
+  bloomScale                                 cb=$Params      off=0     PS  shader=476 ev=75159
+  ssao_screenParams                          cb=$Params      off=144   PS  shader=555 ev=66160
+
+=== TAA $Params @ 74777 ===
+PS cbuffer blocks: 1
+  cbuf0 first16: 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+     DiffuseColor                 [  0] 1, 1, 0, 0

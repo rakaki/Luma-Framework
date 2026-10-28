@@ -1,0 +1,25 @@
+-- 2717  R8G8_UINT 2560x1440
+   bytes=7372800 status=None
+   sampled=460800  exactly(128,128)=0.00%
+   top buckets: [((0, 0), 414907), ((2, 0), 45098), ((0, 3), 601), ((0, 2), 194)]
+   first64: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+-- 78375  R32_TYPELESS 2560x1440
+   bytes=14745600 status=None
+   samples=230400 min=1.950558 p50=26.550907 max=1063.314697 mean=22.767915
+   integer-valued=0.0%
+
+-- 78370  R16G16B16A16_TYPELESS 2560x1440
+   bytes=29491200 status=None
+   ch0 mean=0.1488 min=0.0000 max=1.6787
+   ch1 mean=0.1542 min=0.0000 max=1.0820
+   ch2 mean=0.1674 min=0.0000 max=1.1270
+   ch3 mean=1.0000 min=1.0000 max=1.0000
+
+-- 2258  R11G11B10_FLOAT 2560x1440
+   bytes=14745600 status=None
+
+-- 2739  R32_TYPELESS 2560x1440
+   bytes=14745600 status=None
+   samples=230400 min=1.950746 p50=26.572145 max=1063.314697 mean=22.769018
+   integer-valued=0.0%

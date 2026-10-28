@@ -1,0 +1,22 @@
+file Digimon Story Time Stranger_2026.10.27_11.45.55_frame11316.rdc replay <Result: 'Success'>
+blocks=1
+
+=== block 0 res=ResourceId::2172 (128 floats) ===
+  DiffuseColor             @  0            +1,           +1,           +0,           +0
+  wCameraPosition          @ 16            +0,           +0,           +0,           +0
+  wCameraRightVector       @ 32            +0,           +0,           +0,           +0
+  wCameraUpVector          @ 48            +0,           +0,           +0,           +0
+  wCameraFrontVector       @ 64            +0,           +0,           +0,           +0
+  wCameraProjJitter        @ 80            +0,           +0,           +0,           +0
+  ColorTextureSize         @ 96            +0,           +0,           +0,           +0
+  TemporalAAParams0        @112            +0,           +0,           +0,           +0
+  TemporalAAParams1        @128            +0,           +0,           +0,           +0
+  TemporalAAParams2        @144            +0,           +0,           +0,           +0
+  TemporalAAParams3        @160            +0,           +0,           +0,           +0
+  TemporalAAParams4        @176            +0,           +0,           +0,           +0
+  TemporalAAParams5        @192            +0,           +0,           +0,           +0
+  TemporalAAParams6        @208            +0,           +0,           +0,           +0
+  CorrectHistoryViewParams @224            +0,           +0,           +0,           +0
+  PrevViewProj(60-75)      @240            +0,           +0,           +0,           +0
+  DepthViewProj(76-91)     @304            +0,           +0,           +0,           +0
+  ViewProj(92-107)         @368            +0,           +0,           +0,           +0

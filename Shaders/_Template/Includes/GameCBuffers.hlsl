@@ -16,11 +16,20 @@ namespace CB
 		uint GameSetting02;
 	};
 	
-	// Define the game specific cbuffer (instance/pass) data here
-	struct LumaGameData
-	{
-		float Dummy; // hlsl doesn't support empty structs
-	};
+// Define the game specific cbuffer (instance/pass) data here
+// Per pass data consumed by the TAA replacement shader to build motion vectors.
+// The "current" camera is read straight from the engine's own $Params cbuffer (b0),
+// only the previous frame has to be smuggled through here.
+struct LumaGameData
+{
+float4 PrevCamRight;   // xyz = right vector, w = tan(fovX/2)
+float4 PrevCamUp;      // xyz = up vector,    w = tan(fovY/2)
+float4 PrevCamFront;   // xyz = front vector
+float4 PrevCamPos;     // xyz = camera position
+float2 OutputSize;     // full output/swapchain size, for converting UV deltas to pixels
+float  PrevCamValid;   // 1 when PrevCam* holds a real previous frame
+float  Pad0;
+};
 }
 
 #endif // LUMA_GAME_CB_STRUCTS
