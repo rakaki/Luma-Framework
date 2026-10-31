@@ -46,6 +46,7 @@
 // Compiled out of release builds (it costs GPU readbacks and file IO per frame).
 // ---------------------------------------------------------------------------
 #include <cstdarg>
+#include <intrin.h>
 #include <mutex>
 #include <set>
 
@@ -89,6 +90,741 @@ static const char* DiagFmtName(DXGI_FORMAT fmt)
 }
 
 #endif // DEVELOPMENT (log only helpers above; the cbuffer reader below is needed at runtime)
+
+
+#if DEVELOPMENT
+// Forces the swapchain to the window's client size. The engine derives its internal
+// render size from "resolution_type" but also creates the swapchain at that (smaller)
+// size, which makes DWM stretch the image to the window. Without this, DLSS has nowhere
+// to write a full resolution frame.
+static bool ProbeCreateSwapchain(reshade::api::device_api api, reshade::api::swapchain_desc& desc, void* hwnd)
+{
+   // Optional override, read from Binaries/swapforce.txt ("WxH"): lets us test whether the
+   // engine survives a swapchain that is bigger than its own internal resolution.
+   unsigned int width = 0;
+   unsigned int height = 0;
+   FILE* file = nullptr;
+   if (fopen_s(&file, "C:\Users\da7\dev\luma-fw\Binaries\swapforce.txt", "r") == 0 && file != nullptr)
+   {
+      if (fscanf_s(file, "%ux%u", &width, &height) != 2)
+         width = height = 0;
+      fclose(file);
+   }
+   if (width > 0 && height > 0 && desc.back_buffer.type == reshade::api::resource_type::texture_2d)
+   {
+      DiagLogF("SWAPCHAIN: requested %ux%u -> forcing %ux%u", desc.back_buffer.texture.width, desc.back_buffer.texture.height, width, height);
+      desc.back_buffer.texture.width = width;
+      desc.back_buffer.texture.height = height;
+   }
+   (void)hwnd;
+   return true;
+}
+#endif
+
+#if !DEVELOPMENT
+// The stage 2 hook below is shared by release and development; release just loses the log.
+static inline void DiagLogF(const char*, ...) {}
+#endif
+
+// Size the frame graph is actually built at. Stage 2 renders the whole pass graph below
+// the swapchain size (hooked at 0x14029B970), so device_data.render_resolution no longer
+// describes it and both the jitter injection and the upscale need this instead.
+static volatile LONG g_graph_width = 0;
+static volatile LONG g_graph_height = 0;
+
+#if DEVELOPMENT
+// Logs the creation stack of every distinct render target size, so we can find the
+// engine function that decides the internal render resolution (stage 2).
+// The handler must not touch the log or allocate: doing that inside the callback
+// killed the game. It only records sizes and return addresses, OnPresent flushes them.
+static int g_probe_mode = 0; // 0 = off, 1 = record sizes, 2 = also capture stacks
+static volatile LONG g_probe_entry_count = 0;
+
+struct ProbeEntry
+{
+   uint32_t width;
+   uint32_t height;
+   uint32_t levels;
+   void* frames[10];
+};
+
+static ProbeEntry g_probe_entries[96];
+
+static bool ProbeCreateResource(reshade::api::device* device, reshade::api::resource_desc& desc, reshade::api::subresource_data* initial_data, reshade::api::resource_usage initial_state)
+{
+   if (desc.type != reshade::api::resource_type::texture_2d)
+      return true;
+   if (((uint32_t)desc.usage & (uint32_t)reshade::api::resource_usage::render_target) == 0)
+      return true;
+
+   const LONG index = InterlockedIncrement(&g_probe_entry_count) - 1;
+   if (index < 0 || index >= (LONG)(sizeof(g_probe_entries) / sizeof(g_probe_entries[0])))
+      return true;
+
+   ProbeEntry& entry = g_probe_entries[index];
+   entry.width = desc.texture.width;
+   entry.height = desc.texture.height;
+   entry.levels = desc.texture.levels;
+   if (g_probe_mode >= 2)
+      CaptureStackBackTrace(0, 10, entry.frames, nullptr);
+   return true;
+}
+
+// init_resource is a void event fired after creation: no desc mutation involved, so it
+// should not trip whatever makes create_resource fatal for this game.
+static void ProbeInitResource(reshade::api::device* device, const reshade::api::resource_desc& desc, const reshade::api::subresource_data* initial_data, reshade::api::resource_usage initial_state, reshade::api::resource resource)
+{
+   if (desc.type != reshade::api::resource_type::texture_2d)
+      return;
+   if ((uint32_t(desc.usage) & uint32_t(reshade::api::resource_usage::render_target)) == 0)
+      return;
+
+   const LONG index = InterlockedIncrement(&g_probe_entry_count) - 1;
+   if (index < 0 || index >= (LONG)(sizeof(g_probe_entries) / sizeof(g_probe_entries[0])))
+      return;
+
+   ProbeEntry& entry = g_probe_entries[index];
+   entry.width = desc.texture.width;
+   entry.height = desc.texture.height;
+   entry.levels = desc.texture.levels;
+   if (g_probe_mode >= 2)
+      CaptureStackBackTrace(0, 10, entry.frames, nullptr);
+}
+
+static void ProbeOnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, const reshade::api::rect* source_rect, const reshade::api::rect* dest_rect, uint32_t dirty_rect_count, const reshade::api::rect* dirty_rects)
+{
+   InterlockedIncrement(&g_probe_entry_count);
+}
+
+static void ProbeFlushEntries()
+{
+   static LONG s_flushed = 0;
+   const LONG total = g_probe_entry_count;
+   if (total <= s_flushed)
+      return;
+
+   HMODULE exe = GetModuleHandleW(nullptr);
+   const LONG limit = (total < (LONG)(sizeof(g_probe_entries) / sizeof(g_probe_entries[0]))) ? total : (LONG)(sizeof(g_probe_entries) / sizeof(g_probe_entries[0]));
+   for (LONG i = s_flushed; i < limit; ++i)
+   {
+      const ProbeEntry& entry = g_probe_entries[i];
+      char line[512];
+      int pos = sprintf_s(line, sizeof(line), "RTX: %ux%u mips=%u stack:", entry.width, entry.height, entry.levels);
+      if (g_probe_mode >= 2)
+      {
+         int engine_frames = 0;
+         for (int f = 0; f < 10 && entry.frames[f] != nullptr; ++f)
+         {
+            if (pos < 0 || pos >= (int)sizeof(line) - 24)
+               break;
+            HMODULE module = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)entry.frames[f], &module);
+            if (module != exe)
+               continue;
+            pos += sprintf_s(line + pos, sizeof(line) - pos, " +%llX", (unsigned long long)((char*)entry.frames[f] - (char*)exe));
+            if (++engine_frames >= 10)
+               break;
+         }
+      }
+      DiagLogF("%s", line);
+   }
+   s_flushed = limit;
+}
+#endif // DEVELOPMENT
+
+
+// ---------------------------------------------------------------------------
+// Stage 2: view size override.
+//
+// Reverse engineered chain for the frame render graph (2026-10-28):
+//   0x14028E3A0  scene renderer entry, rdx = &{ u32 w, u32 h, u8 flag }
+//   0x1404279C0  copies that struct, creates the 3840x2160 shared targets
+//   0x14029B970  builds the whole pass graph (dispatch table slot 20)
+//   0x1404518C0  per pass: forwards { w, h } plus the aspect factors taken from
+//                ctx[0x19850]+0x14/0x18 (those are letterbox ratios, NOT rates)
+//   0x14029A69E  reads [rdx] / [rdx+4] and allocates the entire RT pool
+//   -> 0x1403546B0 -> resource manager 0x1402B2B80 -> CreateTexture2D
+//
+// NOTE: this stays enabled in release, it is the whole stage 2 feature.
+//
+// No frame in that chain does any arithmetic on the size: every one of them just
+// forwards the same pointer, and the value ultimately comes from the window
+// (properties "App.Window.W" / "App.Window.H" read at 0x140D34CC0).
+// There is no "screen size * rate = view size" function in the engine, so the
+// decoupling has to be injected here: the single point every pass size comes from.
+// ---------------------------------------------------------------------------
+#include "../../External/reshade/deps/minhook/include/MinHook.h"
+
+struct ViewSizeArg
+{
+   uint32_t width;
+   uint32_t height;
+   uint32_t flag;
+   uint32_t pad;
+};
+
+typedef void* (__fastcall* ViewSizeFn)(void* self, const ViewSizeArg* size);
+
+static ViewSizeFn s_view_size_original = nullptr;
+static float s_view_scale = 1.0f;
+static volatile LONG s_view_hits = 0;
+static volatile LONG s_view_src_w = 0;
+static volatile LONG s_view_src_h = 0;
+
+// Runs on the render thread inside the engine: no logging, no allocation.
+static void* __fastcall ViewSizeDetour(void* self, const ViewSizeArg* size)
+{
+   if (size == nullptr || s_view_size_original == nullptr)
+      return nullptr;
+
+   const uint32_t src_w = size->width;
+   const uint32_t src_h = size->height;
+   InterlockedIncrement(&s_view_hits);
+   InterlockedExchange(&s_view_src_w, (LONG)src_w);
+   InterlockedExchange(&s_view_src_h, (LONG)src_h);
+
+   if (s_view_scale > 0.05f && s_view_scale < 0.999f && src_w > 16 && src_h > 16)
+   {
+      ViewSizeArg scaled;
+      scaled.width = (uint32_t)((float)src_w * s_view_scale + 0.5f);
+      scaled.height = (uint32_t)((float)src_h * s_view_scale + 0.5f);
+      scaled.flag = size->flag;
+      scaled.pad = 0;
+      InterlockedExchange(&g_graph_width, (LONG)scaled.width);
+      InterlockedExchange(&g_graph_height, (LONG)scaled.height);
+      return s_view_size_original(self, &scaled);
+   }
+
+   InterlockedExchange(&g_graph_width, (LONG)src_w);
+   InterlockedExchange(&g_graph_height, (LONG)src_h);
+   return s_view_size_original(self, size);
+}
+
+static void InstallViewSizeHook()
+{
+   // "sr_rate.txt" next to the game exe is the shipped switch; the developer copy is the
+   // fallback so the dev build keeps working without touching the game folder.
+   const char* candidates[] = { "sr_rate.txt", "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sr_rate.txt" };
+   for (const char* candidate : candidates)
+   {
+      FILE* file = nullptr;
+      if (fopen_s(&file, candidate, "r") != 0 || file == nullptr)
+         continue;
+      float value = 1.0f;
+      if (fscanf_s(file, "%f", &value) == 1 && value > 0.05f && value <= 1.0f)
+      {
+         s_view_scale = value;
+         fclose(file);
+         break;
+      }
+      fclose(file);
+   }
+
+   const MH_STATUS initialized = MH_Initialize();
+   if (initialized != MH_OK && initialized != MH_ERROR_ALREADY_INITIALIZED)
+   {
+      DiagLogF("VIEW: MinHook init failed (%d)", (int)initialized);
+      return;
+   }
+
+   HMODULE exe = GetModuleHandleW(nullptr);
+   void* target = (char*)exe + (__int64)(0x14029B970ull - 0x140000000ull);
+   if (MH_CreateHook(target, (void*)&ViewSizeDetour, (void**)&s_view_size_original) != MH_OK ||
+       MH_EnableHook(target) != MH_OK)
+   {
+      DiagLogF("VIEW: hook at %p failed, leaving the engine untouched", target);
+      s_view_size_original = nullptr;
+      return;
+   }
+
+   DiagLogF("VIEW: hook at %p installed, scale %.4f", target, (double)s_view_scale);
+
+   // Release builds have no diag trace, so the one line that proves the feature is live
+   // has to go to ReShade.log instead.
+   char buffer[256];
+   sprintf_s(buffer, "[Luma] SR: view size hook at %p, render scale %.4f", target, (double)s_view_scale);
+   reshade::log::message(reshade::log::level::info, buffer);
+}
+
+#if DEVELOPMENT
+// Called from OnPresent so the detour itself stays allocation free.
+static void FlushViewSizeStats()
+{
+   static LONG s_reported = 0;
+   const LONG hits = s_view_hits;
+   if (hits == s_reported)
+      return;
+   s_reported = hits;
+   DiagLogF("VIEW: graph build #%ld %ux%u -> %ux%u (scale %.4f)", hits,
+      (unsigned)s_view_src_w, (unsigned)s_view_src_h,
+      (unsigned)g_graph_width, (unsigned)g_graph_height, (double)s_view_scale);
+}
+#endif // DEVELOPMENT
+
+#if DEVELOPMENT
+// ---------------------------------------------------------------------------
+// Plan A probe 1: per pass view size.
+//
+// 0x1404518C0 is the only place in the graph build chain that hands a { w, h }
+// to an individual pass. "Keep post processing and UI at the output resolution"
+// only works if that size can differ per pass, so the decisive experiment is to
+// log every call it receives over one whole frame:
+//   - every call gets the same size -> per pass sizing happens elsewhere (most
+//     likely the RT pool's mip levels, which is exactly how the half resolution
+//     chain shows up as 853x480), so plan A has to touch the pool instead
+//   - sizes differ per call -> the tail of the chain can simply be asked for the
+//     full size and the plan works as written
+//
+// The detour runs on the render thread inside the engine, so it only appends to
+// a fixed array: no allocation, no logging, no locks.
+// ---------------------------------------------------------------------------
+constexpr LONG kPassSizeRecs = 512;
+
+struct PassSizeRec
+{
+   void* self;
+   void* arg2;
+   void* arg3;
+   void* caller;
+   LONG frame;
+   uint32_t width;
+   uint32_t height;
+   int raw[4];
+};
+
+static PassSizeRec g_pass_size_recs[kPassSizeRecs];
+static volatile LONG g_pass_size_count = 0;
+static volatile LONG g_pass_frame_id = 0;
+static volatile LONG g_pass_size_shape = 0;    // 0 = unprobed, 1 = arg2 really is { w, h }
+static volatile LONG g_pass_size_rejected = 0;
+static volatile LONG g_pass_size_base = 0;
+
+typedef void* (__fastcall* PassSizeFn)(void* self, const void* arg2, const void* arg3, void* arg4);
+static PassSizeFn s_pass_size_original = nullptr;
+
+static void* __fastcall PassSizeDetour(void* self, const void* arg2, const void* arg3, void* arg4)
+{
+   const LONG index = InterlockedIncrement(&g_pass_size_count) - 1;
+   PassSizeRec& rec = g_pass_size_recs[index % kPassSizeRecs];
+   rec.self = self;
+   rec.arg2 = (void*)arg2;
+   rec.arg3 = (void*)arg3;
+   rec.caller = _ReturnAddress();
+   rec.frame = g_pass_frame_id;
+   rec.width = 0;
+   rec.height = 0;
+   rec.raw[0] = rec.raw[1] = rec.raw[2] = rec.raw[3] = 0;
+
+   if (arg2 != nullptr)
+   {
+      bool readable = g_pass_size_shape != 0;
+      if (!readable)
+      {
+         MEMORY_BASIC_INFORMATION info = {};
+         if (VirtualQuery(arg2, &info, sizeof(info)) == sizeof(info) &&
+             info.State == MEM_COMMIT &&
+             (info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0 &&
+             (const uint8_t*)arg2 + 16 <= (const uint8_t*)info.BaseAddress + info.RegionSize)
+            readable = true;
+      }
+      if (readable)
+      {
+         memcpy(rec.raw, arg2, sizeof(rec.raw));
+         if (g_pass_size_shape == 0)
+         {
+            // Plausible width/height in the first two dwords: treat the layout as confirmed
+            // and stop paying for VirtualQuery on every call.
+            if (rec.raw[0] >= 16 && rec.raw[0] <= 16384 && rec.raw[1] >= 16 && rec.raw[1] <= 16384)
+               InterlockedExchange(&g_pass_size_shape, 1);
+            else
+               InterlockedIncrement(&g_pass_size_rejected);
+         }
+         if (g_pass_size_shape != 0)
+         {
+            rec.width = (uint32_t)rec.raw[0];
+            rec.height = (uint32_t)rec.raw[1];
+         }
+      }
+   }
+
+   return s_pass_size_original(self, arg2, arg3, arg4);
+}
+
+static void InstallPassSizeHook()
+{
+   HMODULE exe = GetModuleHandleW(nullptr);
+   void* target = (char*)exe + (__int64)(0x1404518C0ull - 0x140000000ull);
+   const MH_STATUS created = MH_CreateHook(target, (void*)&PassSizeDetour, (void**)&s_pass_size_original);
+   if (created != MH_OK || MH_EnableHook(target) != MH_OK)
+   {
+      DiagLogF("PASS: size hook at %p failed (%d)", target, (int)created);
+      s_pass_size_original = nullptr;
+      return;
+   }
+   DiagLogF("PASS: size hook at %p installed", target);
+}
+
+// ---------------------------------------------------------------------------
+// Plan A probe 2: the whole pass list of one frame.
+//
+// Written every kPassDumpInterval presents, so no manual trigger is needed: the
+// file always holds the most recent frame, i.e. whatever is on screen while the
+// game is being played. Apart from the draw order it records the mip slice and
+// mip count of every target, which is what tells apart "the pass renders into a
+// mip of a graph sized pool texture" from "there is a real per size allocation".
+// ---------------------------------------------------------------------------
+constexpr LONG kPassDumpInterval = 600;
+
+static FILE* g_pass_dump_file = nullptr;
+static volatile LONG g_frame_draw_index = 0;
+
+static void PassDumpView(FILE* file, const char* tag, ID3D11View* view, bool depth)
+{
+   fprintf(file, " %s=", tag);
+   if (view == nullptr)
+   {
+      fprintf(file, "none");
+      return;
+   }
+
+   com_ptr<ID3D11Resource> resource;
+   view->GetResource(&resource);
+   com_ptr<ID3D11Texture2D> texture;
+   if (resource.get() == nullptr || FAILED(resource->QueryInterface(&texture)))
+   {
+      fprintf(file, "?");
+      return;
+   }
+
+   D3D11_TEXTURE2D_DESC desc = {};
+   texture->GetDesc(&desc);
+
+   UINT mip_slice = 0;
+   if (depth)
+   {
+      com_ptr<ID3D11DepthStencilView> dsv;
+      if (SUCCEEDED(view->QueryInterface(&dsv)) && dsv.get() != nullptr)
+      {
+         D3D11_DEPTH_STENCIL_VIEW_DESC vd = {};
+         dsv->GetDesc(&vd);
+         if (vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D)
+            mip_slice = vd.Texture2D.MipSlice;
+      }
+   }
+   else
+   {
+      com_ptr<ID3D11RenderTargetView> rtv;
+      if (SUCCEEDED(view->QueryInterface(&rtv)) && rtv.get() != nullptr)
+      {
+         D3D11_RENDER_TARGET_VIEW_DESC vd = {};
+         rtv->GetDesc(&vd);
+         if (vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D)
+            mip_slice = vd.Texture2D.MipSlice;
+      }
+   }
+
+   fprintf(file, "%ux%u/%s/mip%u-of-%u", desc.Width, desc.Height,
+      DiagFmtName(desc.Format), mip_slice, desc.MipLevels);
+}
+
+static void PassDumpBegin()
+{
+   if (fopen_s(&g_pass_dump_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\passdump_out.txt", "w") != 0)
+      g_pass_dump_file = nullptr;
+   g_pass_size_base = g_pass_size_count;
+   if (g_pass_dump_file == nullptr)
+      return;
+   fprintf(g_pass_dump_file, "FRAME graph=%ux%u scale=%.4f draws=%ld pass_size_calls=%ld shape=%ld\n",
+      (unsigned)g_graph_width, (unsigned)g_graph_height, (double)s_view_scale,
+      (long)g_frame_draw_index, (long)g_pass_size_count, (long)g_pass_size_shape);
+}
+
+static void PassDumpEnd()
+{
+   if (g_pass_dump_file == nullptr)
+      return;
+
+   LONG total = g_pass_size_count;
+   LONG base = g_pass_size_base;
+   // The graph is built once and cached, so most frames see no new calls at all: fall
+   // back to showing the most recent ones instead of an empty list.
+   const bool carried_over = (total == base);
+   if (carried_over)
+      base = (total > 8) ? (total - 8) : 0;
+   if (total - base > kPassSizeRecs)
+      base = total - kPassSizeRecs;
+
+   fprintf(g_pass_dump_file, "PASS-SIZE new=%ld window=%ld..%ld%s shape=%ld rejected=%ld\n",
+      (long)(total - g_pass_size_base), (long)base, (long)total,
+      carried_over ? " (nothing new this frame)" : "",
+      (long)g_pass_size_shape, (long)g_pass_size_rejected);
+
+   HMODULE exe = GetModuleHandleW(nullptr);
+   for (LONG i = base; i < total; ++i)
+   {
+      const PassSizeRec& rec = g_pass_size_recs[i % kPassSizeRecs];
+      fprintf(g_pass_dump_file, "  P %3ld frame=%ld self=%p %ux%u raw=%d,%d,%d,%d arg3=%p from=+%llX\n",
+         (long)(i - base), (long)rec.frame, rec.self, rec.width, rec.height,
+         rec.raw[0], rec.raw[1], rec.raw[2], rec.raw[3], rec.arg3,
+         (unsigned long long)((char*)rec.caller - (char*)exe));
+   }
+
+   fclose(g_pass_dump_file);
+   g_pass_dump_file = nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Cost split probe.
+//
+// 15.6 ms of frame time that only drops 27% when pixel count drops 2.56x means a
+// large part of the frame is not pixel bound. Measure the split before optimising
+// anything:
+//   submit = first draw entry -> last draw entry on the render thread, i.e. the
+//            part that scales with draw count (engine + driver), not resolution
+//   hook   = time spent inside our own OnDrawOrDispatch (must stay near zero,
+//            otherwise the instrument is measuring itself)
+//   frame  = present to present, already reported by PERF
+// Two QueryPerformanceCounter calls per draw add ~0.2 ms per 5000 draw frame,
+// which is visible in the numbers and has to be subtracted when reading them.
+// ---------------------------------------------------------------------------
+static LARGE_INTEGER g_cost_freq = {};
+static LONGLONG g_cost_first_qpc = 0;
+static LONGLONG g_cost_last_qpc = 0;
+static LONGLONG g_cost_hook_qpc = 0;
+static long g_cost_draws = 0;
+
+struct DiagDrawTimer
+{
+   LARGE_INTEGER start;
+
+   DiagDrawTimer()
+   {
+      if (g_cost_freq.QuadPart == 0)
+         QueryPerformanceFrequency(&g_cost_freq);
+      QueryPerformanceCounter(&start);
+      if (g_cost_draws == 0)
+         g_cost_first_qpc = start.QuadPart;
+      g_cost_last_qpc = start.QuadPart;
+      ++g_cost_draws;
+   }
+
+   ~DiagDrawTimer()
+   {
+      LARGE_INTEGER end = {};
+      QueryPerformanceCounter(&end);
+      g_cost_hook_qpc += end.QuadPart - start.QuadPart;
+   }
+};
+
+// ---------------------------------------------------------------------------
+// Buffer upload probe.
+//
+// The TAA replacement shader needs last frame's camera, which today is fetched with a
+// blocking GPU -> CPU copy (4 ms per frame). If the engine pushes that constant buffer
+// through an UpdateSubresource style call, ReShade hands us the CPU side bytes directly
+// and the readback can disappear entirely; if it uses Map(DISCARD) instead, this route is
+// closed. Count both and check whether the TAA pass' own buffer ever shows up.
+// ---------------------------------------------------------------------------
+static volatile LONG64 g_cam_cb_native = 0; // native ID3D11Buffer* of the TAA pass' slot 0
+static volatile LONG g_cb_update_calls = 0;
+static volatile LONG g_cb_update_hits = 0;
+static volatile LONG g_cb_update_bytes = 0;
+static volatile LONG g_cb_map_calls = 0;
+static volatile LONG g_cb_map_hits = 0;
+
+static bool ProbeUpdateBufferRegion(reshade::api::device* device, const void* data, reshade::api::resource dest, uint64_t dest_offset, uint64_t size)
+{
+   InterlockedIncrement(&g_cb_update_calls);
+   const LONG64 target = g_cam_cb_native;
+   if (target != 0 && (LONG64)dest.handle == target)
+   {
+      InterlockedIncrement(&g_cb_update_hits);
+      InterlockedExchangeAdd(&g_cb_update_bytes, (LONG)((size > 0x10000ull) ? 0x10000 : (LONG)size));
+   }
+   return false; // never skip the engine's own update
+}
+
+static void ProbeMapBufferRegion(reshade::api::device* device, reshade::api::resource resource, uint64_t offset, uint64_t size, reshade::api::map_access access, void** data)
+{
+   InterlockedIncrement(&g_cb_map_calls);
+   const LONG64 target = g_cam_cb_native;
+   if (target != 0 && (LONG64)resource.handle == target)
+      InterlockedIncrement(&g_cb_map_hits);
+}
+#endif // DEVELOPMENT
+
+
+#if DEVELOPMENT
+// ---------------------------------------------------------------------------
+// Stage 2 probe: internal render resolution.
+//
+// The engine keeps its per pass view resolution scaling in a small dev settings
+// system (module "Effect Composer"). The entries are plain floats and can be
+// written at runtime from inside the process, which is far cheaper than trying
+// to reverse D3D texture creation or the ViewResolution objects.
+//
+//   group    : 0x1403FCE90() -> 0x1403FCF70(root) -> 0x140CA18D0(mgr, "Effect Composer")
+//   inner    : *(void**)(group + 8)                                  (0x1403FD420)
+//   find     : 0x1403FFE00(inner, name) -> entry
+//   set float: 0x1403FFCB0(inner, name, value)  (writes entry + 0x14 when type == 3)
+//   entry    : int type @0x00, float value @0x14, name std::string @0x60 (size @0x70, cap @0x78)
+//   entries  : vector<void*> at inner + 0xC0 .. inner + 0xC8
+// ---------------------------------------------------------------------------
+namespace EngineSettings
+{
+   static const unsigned __int64 kImageBase = 0x140000000ull;
+
+   static void* EngineFn(unsigned __int64 va)
+   {
+      HMODULE exe = GetModuleHandleW(nullptr);
+      return (char*)exe + (ptrdiff_t)(va - kImageBase);
+   }
+
+   static void* GetRoot()
+   {
+      using FnRoot = void* (*)();
+      return ((FnRoot)EngineFn(0x1403FCE90))();
+   }
+
+   static void* GetGroup(void* manager)
+   {
+      using FnGroup = void* (*)(void*, const char*);
+      return ((FnGroup)EngineFn(0x140CA18D0))(manager, "Effect Composer");
+   }
+
+   static void* GetInner(void* group)
+   {
+      return group != nullptr ? *(void**)((char*)group + 8) : nullptr;
+   }
+
+   static const char* EntryName(void* entry)
+   {
+      const size_t capacity = *(const size_t*)((char*)entry + 0x78);
+      return capacity > 0xf ? *(const char**)((char*)entry + 0x60) : (const char*)entry + 0x60;
+   }
+
+   static float EntryValue(void* entry)
+   {
+      return *(float*)((char*)entry + 0x14);
+   }
+
+   static void* FindEntry(void* inner, const char* name)
+   {
+      using FnFind = void* (*)(void*, const char*);
+      return ((FnFind)EngineFn(0x1403FFE00))(inner, name);
+   }
+
+   static void SetEntryFloat(void* inner, const char* name, float value)
+   {
+      using FnSet = void (*)(void*, const char*, float);
+      ((FnSet)EngineFn(0x1403FFCB0))(inner, name, value);
+   }
+
+   // Logs every setting whose name smells like resolution/scaling, so we can see
+   // what else is on offer (PostBlur Resolution Rate, Dynamic Resolution, ...).
+   static void DumpRelatedEntries(void* inner)
+   {
+      char** begin = *(char***)((char*)inner + 0xc0);
+      char** end = *(char***)((char*)inner + 0xc8);
+      if (begin == nullptr || end == nullptr || end <= begin)
+      {
+         DiagLogF("SET: could not read the entry vector");
+         return;
+      }
+      int total = 0, shown = 0;
+      for (char** it = begin; it < end && total < 8192; ++it, ++total)
+      {
+         void* entry = *it;
+         if (entry == nullptr)
+            continue;
+         const char* name = EntryName(entry);
+         if (name == nullptr || name[0] == '\0')
+            continue;
+         if (strstr(name, "Resolution") == nullptr && strstr(name, "Rate") == nullptr && strstr(name, "Scale") == nullptr)
+            continue;
+         DiagLogF("SET: %-44s type=%d f=%.4f", name, *(int*)entry, EntryValue(entry));
+         ++shown;
+      }
+      DiagLogF("SET: %d entries in the group, %d matched the resolution filter", total, shown);
+   }
+
+   // Reads Binaries/sr_rate.txt; when it holds a positive value, forces
+   // "Resolution Rate Width/Height" to it. Keeping the value in the file means
+   // the same build can be A/B tested just by editing that file.
+   static void Tick(float output_w, float output_h)
+   {
+      float wanted = 0.f;
+      FILE* file = nullptr;
+      if (fopen_s(&file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sr_rate.txt", "r") != 0 || file == nullptr)
+         return;
+      const int scanned = fscanf_s(file, "%f", &wanted);
+      fclose(file);
+      if (scanned != 1 || wanted <= 0.f || wanted > 8.f)
+         return;
+
+      static bool s_dumped = false;
+      static int s_attempts = 0;
+      static void* s_inner = nullptr;
+      static float s_last_written = -1.f;
+
+      // The registry only exists once the graphics modules have initialised, so keep
+      // retrying instead of latching a failure on the first few frames.
+      if (s_inner == nullptr)
+      {
+         ++s_attempts;
+         void* root = GetRoot();
+         void* manager = root != nullptr ? *(void**)root : nullptr;
+         void* group = manager != nullptr ? GetGroup(manager) : nullptr;
+         s_inner = GetInner(group);
+         if (s_inner == nullptr)
+         {
+            if ((s_attempts % 40) == 1)
+               DiagLogF("SET: retry %d, root %p manager %p group %p (output %.0fx%.0f)", s_attempts, root, manager, group, output_w, output_h);
+            return;
+         }
+         DiagLogF("SET: resolved after %d attempts, root %p manager %p group %p inner %p", s_attempts, root, manager, group, s_inner);
+         if (!s_dumped)
+         {
+            s_dumped = true;
+            DumpRelatedEntries(s_inner);
+         }
+      }
+
+      void* entry = FindEntry(s_inner, "Resolution Rate Width");
+      if (entry == nullptr)
+      {
+         static bool s_entry_missing_logged = false;
+         if (!s_entry_missing_logged)
+         {
+            s_entry_missing_logged = true;
+            DiagLogF("SET: entry \"Resolution Rate Width\" not found");
+         }
+         return;
+      }
+
+      const int type = *(int*)entry;
+      const float current = EntryValue(entry);
+      if (type != 3)
+      {
+         if (s_last_written < 0.f)
+         {
+            s_last_written = 0.f;
+            DiagLogF("SET: entry type is %d (expected 3 = float), not writing", type);
+         }
+         return;
+      }
+
+      if (s_last_written != wanted)
+      {
+         SetEntryFloat(s_inner, "Resolution Rate Width", wanted);
+         SetEntryFloat(s_inner, "Resolution Rate Height", wanted);
+         s_last_written = wanted;
+         DiagLogF("SET: \"Resolution Rate Width/Height\" %.4f -> %.4f (read back %.4f)", current, wanted, EntryValue(entry));
+      }
+   }
+}
+#endif // DEVELOPMENT
+
 
 // Reads PS slot 0 respecting D3D11.1 constant buffer offsetting (the engine binds a
 // huge shared pool and offsets into it, so PSGetConstantBuffers alone gives zeros).
@@ -194,6 +930,15 @@ static DXGI_FORMAT DiagViewFormat(ID3D11View* view, unsigned int* width = nullpt
 // Off by default: injecting jitter breaks character shading (see the doc), so it is
 // opt-in through Binaries/jitter_on.txt only.
 static bool g_inject_jitter = false;
+
+// Camera cbuffer readback: a GPU -> CPU copy followed by a blocking Map, which drains the
+// pipeline once per frame. The switch exists to measure what that actually costs (the COST
+// probe blames it for ~7 ms of the frame) without rebuilding.
+static bool g_cam_readback = false;
+// The verbose per-TAA-hit cbuffer dump also stalls the pipeline. Off by default so it does
+// not pollute the timings.
+static bool g_taa_dump = false;
+
 static bool g_enable_sr = true;
 // Debug: jitter_on.txt mode 0 = off, 1 = real sub-pixel offset, 2 = go through the same
 // viewport writes but with a zero offset (isolates "the offset value" from "touching the viewport").
@@ -244,6 +989,30 @@ struct TemplateGameDeviceData final : public GameDeviceData
    com_ptr<ID3D11ShaderResourceView> depth_srv;  // R32_FLOAT view over the TAA depth output
    ID3D11Resource* depth_srv_owner = nullptr;
    bool sr_failure_logged = false;
+
+   // Stage 2 "upscale at the end" state: the TAA pass is the last place that knows the
+   // depth and motion vectors, so they are mirrored here and consumed by the final
+   // 1600x900 -> 2560x1440 composite pass.
+   struct UpscaleState
+   {
+      com_ptr<ID3D11Texture2D> depth_copy;
+      com_ptr<ID3D11Texture2D> mv_copy;
+      com_ptr<ID3D11Texture2D> upscale_out;
+      com_ptr<ID3D11ShaderResourceView> upscale_srv;
+      ID3D11Resource* upscale_srv_owner = nullptr;
+
+      // Camera history kept entirely on the GPU: the TAA pass' constant buffer segment is
+      // copied into this buffer right after its draw, and next frame's shader reads it as
+      // the previous camera. Replaces a blocking GPU -> CPU readback that cost ~4 ms.
+      com_ptr<ID3D11Buffer> cam_persist;
+      com_ptr<ID3D11ShaderResourceView> cam_persist_srv;
+      bool cam_ready = false;
+      UINT scene_w = 0;
+      UINT scene_h = 0;
+      bool captured = false;
+      bool logged = false;
+   };
+   UpscaleState upscale;
 
    // Camera state, needed to build camera motion vectors
    struct CameraState
@@ -315,6 +1084,70 @@ public:
       // Set "device_data.cb_luma_global_settings_dirty" to true if you changed values and need a re-upload to the GPU before OnPresent() (i.e. during OnDrawOrDispatch()).
       default_luma_global_game_settings.GameSetting01 = cb_luma_global_settings.GameSettings.GameSetting01 = 0.5f;
       default_luma_global_game_settings.GameSetting02 = cb_luma_global_settings.GameSettings.GameSetting02 = 33;
+
+#if DEVELOPMENT
+      // NOTE: registering addon_event::create_resource and walking its stack crashes this
+      // game (it dies right after device init), so the resource probe was dropped. The
+      // internal render size is driven by "resolution_type" in graphic_setting_data.ini.
+      // Forcing the swapchain to the desktop size while the engine renders at the
+      // resolution_type size results in a black screen (the engine's present path breaks),
+      // so this stays off. Kept for reference only.
+      // reshade::register_event<reshade::addon_event::create_swapchain>(&ProbeCreateSwapchain);
+
+      {
+         FILE* mode_file = nullptr;
+         if (fopen_s(&mode_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\probe_mode.txt", "r") == 0 && mode_file != nullptr)
+         {
+            if (fscanf_s(mode_file, "%d", &g_probe_mode) != 1)
+               g_probe_mode = 0;
+            fclose(mode_file);
+         }
+         // create_swapchain is safe to register here (unlike create_resource); it lets us
+         // test whether the engine tolerates a swapchain bigger than its internal resolution.
+         reshade::register_event<reshade::addon_event::create_swapchain>(&ProbeCreateSwapchain);
+
+      }
+#endif
+   }
+
+   // Called right after the addon is registered with ReShade and before the core
+   // registers its own events, which is the only safe moment to add one of our own
+   // (registering during device creation or present dispatch crashes this game).
+   void OnLoad(std::filesystem::path& file_path, bool failed) override
+   {
+      // Stage 2: intercept the frame graph build so the passes can render below the
+      // swapchain size. Installed here because this is the only safe registration
+      // point for this game (see the notes above OnLoad's callers). Needed in release too.
+      InstallViewSizeHook();
+#if DEVELOPMENT
+      // Plan A probe: log the per pass view size and drive the frame pass dump.
+      InstallPassSizeHook();
+      reshade::register_event<reshade::addon_event::update_buffer_region>(&ProbeUpdateBufferRegion);
+      reshade::register_event<reshade::addon_event::map_buffer_region>(&ProbeMapBufferRegion);
+      DiagLogF("CBUPD: buffer upload probes registered");
+      FILE* mode_file = nullptr;
+      if (fopen_s(&mode_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\probe_mode.txt", "r") == 0 && mode_file != nullptr)
+      {
+         if (fscanf_s(mode_file, "%d", &g_probe_mode) != 1)
+            g_probe_mode = 0;
+         fclose(mode_file);
+      }
+      if (g_probe_mode == 3)
+      {
+         reshade::register_event<reshade::addon_event::present>(&ProbeOnPresent);
+         DiagLogF("PROBE: present handler registered in OnLoad (registration smoke test)");
+      }
+      else if (g_probe_mode == 4)
+      {
+         reshade::register_event<reshade::addon_event::init_resource>(&ProbeInitResource);
+         DiagLogF("PROBE: init_resource handler registered in OnLoad");
+      }
+      else if (g_probe_mode > 0)
+      {
+         reshade::register_event<reshade::addon_event::create_resource>(&ProbeCreateResource);
+         DiagLogF("PROBE: create_resource handler registered in OnLoad (mode %d)", g_probe_mode);
+      }
+#endif
    }
 
    // This needs to be overridden with your own "GameDeviceData" sub-class (destruction is automatically handled)
@@ -336,11 +1169,315 @@ public:
       data.GameData.PrevCamPos = { cam.pos[0], cam.pos[1], cam.pos[2], cam.pos[3] };
       data.GameData.OutputSize = { device_data.output_resolution.x, device_data.output_resolution.y };
       data.GameData.PrevCamValid = cam.valid ? 1.f : 0.f;
-      data.GameData.Pad0 = 0.f;
+      // Pad0 doubles as "the GPU side camera history holds a usable previous frame", which
+      // is the readback free path the shader prefers.
+      data.GameData.Pad0 = game_device_data.upscale.cam_ready ? 1.f : 0.f;
    }
 
 #if ENABLE_SR
    // Takes over the engine TAA pass with DLSS/FSR.
+   // -------------------------------------------------------------------------
+   // Stage 2: render below the swapchain size, upscale at the very end.
+   //
+   // 0x14029B970 (hooked in InstallViewSizeHook) makes the whole pass graph render at
+   // 1707x960 while the window and the final composite stay at 2560x1440. The TAA pass is
+   // the last one that knows the real depth and motion vectors, so they are mirrored here;
+   // the composite pass (ps 0xC0858664, "1707x960 in -> 2560x1440 out") is then rewritten
+   // so DLSS produces the full size picture and the engine's own blit just copies it 1:1.
+   // -------------------------------------------------------------------------
+   static bool EnsureTexture(ID3D11Device* device, com_ptr<ID3D11Texture2D>& texture,
+                             DXGI_FORMAT format, UINT width, UINT height, UINT bind_flags)
+   {
+      if (texture.get() != nullptr)
+      {
+         D3D11_TEXTURE2D_DESC existing = {};
+         texture->GetDesc(&existing);
+         if (existing.Width == width && existing.Height == height && existing.Format == format &&
+             (existing.BindFlags & bind_flags) == bind_flags)
+            return true;
+      }
+
+      D3D11_TEXTURE2D_DESC desc = {};
+      desc.Width = width;
+      desc.Height = height;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = format;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = bind_flags;
+      texture.reset();
+      return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &texture));
+   }
+
+   // Runs the engine's TAA pass (our replacement shader writes colour + MVs + depth) and
+   // mirrors the two auxiliary targets, because the render target pool reuses them for the
+   // ~150 passes that follow.
+   // Copies the TAA pass' constant buffer segment into the persistent camera buffer, on the
+   // GPU. No readback, no stall: the shader consumes it next frame through t2.
+   static void CaptureCameraHistory(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, TemplateGameDeviceData::UpscaleState& state)
+   {
+      const UINT kCameraBytes = 4096;
+
+      if (state.cam_persist.get() == nullptr)
+      {
+         D3D11_BUFFER_DESC buffer_desc = {};
+         buffer_desc.ByteWidth = kCameraBytes;
+         buffer_desc.Usage = D3D11_USAGE_DEFAULT;
+         buffer_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+         if (FAILED(native_device->CreateBuffer(&buffer_desc, nullptr, &state.cam_persist)))
+         {
+#if DEVELOPMENT
+            DiagLogF("CAMHIST: persistent camera buffer creation failed");
+#endif
+            return;
+         }
+
+         D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+         srv_desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+         srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+         srv_desc.Buffer.FirstElement = 0;
+         srv_desc.Buffer.NumElements = kCameraBytes / 16;
+         if (FAILED(native_device->CreateShaderResourceView(state.cam_persist.get(), &srv_desc, &state.cam_persist_srv)))
+         {
+            state.cam_persist.reset();
+            return;
+         }
+      }
+
+      com_ptr<ID3D11Buffer> cam_cb;
+      UINT first = 0;
+      UINT num = 0;
+      com_ptr<ID3D11DeviceContext1> ctx1;
+      native_device_context->QueryInterface(&ctx1);
+      if (ctx1.get() != nullptr)
+         ctx1->PSGetConstantBuffers1(0, 1, &cam_cb, &first, &num);
+      else
+         native_device_context->PSGetConstantBuffers(0, 1, &cam_cb);
+      if (cam_cb.get() == nullptr)
+         return;
+
+      UINT bytes = 0;
+      if (num == 0 || num == 0xFFFFFFFFu)
+      {
+         D3D11_BUFFER_DESC cb_desc = {};
+         cam_cb->GetDesc(&cb_desc);
+         first = 0;
+         bytes = cb_desc.ByteWidth;
+      }
+      else
+      {
+         bytes = num * 16;
+      }
+      if (bytes > kCameraBytes)
+         bytes = kCameraBytes;
+      if (bytes < 128)
+         return;
+
+      D3D11_BOX box = { first * 16, 0, 0, first * 16 + bytes, 1, 1 };
+      native_device_context->CopySubresourceRegion(state.cam_persist.get(), 0, 0, 0, 0, cam_cb.get(), 0, &box);
+      state.cam_ready = true;
+   }
+
+   bool CaptureUpscaleInputs(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context,
+                             TemplateGameDeviceData& game_device_data, std::function<void()>* original_draw_dispatch_func)
+   {
+      com_ptr<ID3D11RenderTargetView> rtvs[3];
+      native_device_context->OMGetRenderTargets(3, &rtvs[0], nullptr);
+
+      com_ptr<ID3D11Resource> mv_resource;
+      com_ptr<ID3D11Resource> depth_resource;
+      if (rtvs[1].get() != nullptr) rtvs[1]->GetResource(&mv_resource);
+      if (rtvs[2].get() != nullptr) rtvs[2]->GetResource(&depth_resource);
+
+      auto& state = game_device_data.upscale;
+
+      // Camera history, GPU side: hand last frame's copy to the replacement shader (t2) so
+      // it can reproject against the previous camera without any CPU readback.
+      com_ptr<ID3D11ShaderResourceView> saved_prev_cam_srv;
+      {
+         ID3D11ShaderResourceView* raw_prev = nullptr;
+         native_device_context->PSGetShaderResources(2, 1, &raw_prev);
+         saved_prev_cam_srv = AdoptComPtr(raw_prev);
+      }
+      if (state.cam_ready && state.cam_persist_srv.get() != nullptr)
+      {
+         ID3D11ShaderResourceView* bind = state.cam_persist_srv.get();
+         native_device_context->PSSetShaderResources(2, 1, &bind);
+      }
+
+      if (original_draw_dispatch_func != nullptr)
+         (*original_draw_dispatch_func)();
+
+      // Mirror this frame's camera cbuffer segment on the GPU; it is consumed next frame.
+      // The SRV has to come off the slot first so the copy is not a read/write hazard.
+      {
+         ID3D11ShaderResourceView* unbind = nullptr;
+         native_device_context->PSSetShaderResources(2, 1, &unbind);
+         CaptureCameraHistory(native_device, native_device_context, state);
+      }
+      {
+         ID3D11ShaderResourceView* restore_prev = saved_prev_cam_srv.get();
+         native_device_context->PSSetShaderResources(2, 1, &restore_prev);
+      }
+
+      if (mv_resource.get() == nullptr || depth_resource.get() == nullptr)
+         return false;
+
+      com_ptr<ID3D11Texture2D> mv_texture;
+      com_ptr<ID3D11Texture2D> depth_texture;
+      if (FAILED(mv_resource->QueryInterface(&mv_texture)) || FAILED(depth_resource->QueryInterface(&depth_texture)))
+         return false;
+
+      D3D11_TEXTURE2D_DESC mv_desc = {};
+      D3D11_TEXTURE2D_DESC depth_desc = {};
+      mv_texture->GetDesc(&mv_desc);
+      depth_texture->GetDesc(&depth_desc);
+      if (mv_desc.Width < 32 || mv_desc.Height < 32)
+         return false;
+
+      if (!EnsureTexture(native_device, state.mv_copy, DXGI_FORMAT_R16G16B16A16_FLOAT, mv_desc.Width, mv_desc.Height, D3D11_BIND_SHADER_RESOURCE) ||
+          !EnsureTexture(native_device, state.depth_copy, DXGI_FORMAT_R32_FLOAT, depth_desc.Width, depth_desc.Height, D3D11_BIND_SHADER_RESOURCE))
+         return false;
+
+      native_device_context->CopyResource(state.mv_copy.get(), mv_resource.get());
+      native_device_context->CopyResource(state.depth_copy.get(), depth_resource.get());
+
+      state.scene_w = mv_desc.Width;
+      state.scene_h = mv_desc.Height;
+      state.captured = true;
+      return true;
+   }
+
+   bool RunFinalUpscale(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context,
+                        DeviceData& device_data, TemplateGameDeviceData& game_device_data,
+                        std::function<void()>* original_draw_dispatch_func)
+   {
+      auto& state = game_device_data.upscale;
+      if (!g_enable_sr || device_data.sr_type == SR::Type::None || !state.captured || original_draw_dispatch_func == nullptr)
+         return false;
+
+      com_ptr<ID3D11RenderTargetView> rtv;
+      native_device_context->OMGetRenderTargets(1, &rtv, nullptr);
+      if (rtv.get() == nullptr)
+         return false;
+
+      com_ptr<ID3D11Resource> out_resource;
+      rtv->GetResource(&out_resource);
+      com_ptr<ID3D11Texture2D> out_texture;
+      if (out_resource.get() == nullptr || FAILED(out_resource->QueryInterface(&out_texture)))
+         return false;
+
+      D3D11_TEXTURE2D_DESC out_desc = {};
+      out_texture->GetDesc(&out_desc);
+      if (out_desc.Width <= state.scene_w || out_desc.Height <= state.scene_h)
+         return false;
+
+      ID3D11ShaderResourceView* raw_source_srv = nullptr;
+      native_device_context->PSGetShaderResources(0, 1, &raw_source_srv);
+      com_ptr<ID3D11ShaderResourceView> source_srv = AdoptComPtr(raw_source_srv);
+      if (source_srv.get() == nullptr)
+         return false;
+
+      com_ptr<ID3D11Resource> source_resource;
+      source_srv->GetResource(&source_resource);
+      if (source_resource.get() == nullptr)
+         return false;
+
+      const UINT out_w = out_desc.Width;
+      const UINT out_h = out_desc.Height;
+      if (!EnsureTexture(native_device, state.upscale_out, DXGI_FORMAT_R16G16B16A16_FLOAT, out_w, out_h,
+                         D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS))
+         return false;
+
+      if (state.upscale_srv.get() == nullptr || state.upscale_srv_owner != state.upscale_out.get())
+      {
+         state.upscale_srv.reset();
+         D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+         srv_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+         srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+         srv_desc.Texture2D.MipLevels = 1;
+         if (FAILED(native_device->CreateShaderResourceView(state.upscale_out.get(), &srv_desc, &state.upscale_srv)))
+            return false;
+         state.upscale_srv_owner = state.upscale_out.get();
+      }
+
+      auto sr_it = sr_implementations.find(device_data.sr_type);
+      if (sr_it == sr_implementations.end() || sr_it->second.get() == nullptr)
+         return false;
+      SR::InstanceData* instance_data = device_data.GetSRInstanceData();
+      if (instance_data == nullptr || !sr_it->second->HasInit(instance_data))
+         return false;
+
+      SR::SettingsData settings_data;
+      settings_data.output_width = out_w;
+      settings_data.output_height = out_h;
+      settings_data.render_width = state.scene_w;
+      settings_data.render_height = state.scene_h;
+      settings_data.dynamic_resolution = false;
+      settings_data.hdr = false;           // the composite input is already tonemapped
+      settings_data.inverted_depth = true; // the replacement shader writes 1 = near
+      settings_data.mvs_jittered = false;
+      settings_data.mvs_x_scale = 1.f;
+      settings_data.mvs_y_scale = 1.f;
+      settings_data.auto_exposure = false;
+      settings_data.render_preset = dlss_render_preset;
+
+      if (!sr_it->second->UpdateSettings(instance_data, native_device_context, settings_data))
+         return false;
+
+      ID3D11RenderTargetView* no_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+      native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, no_rtvs, nullptr);
+
+      SR::SuperResolutionImpl::DrawData draw_data;
+      draw_data.source_color = source_resource.get();
+      draw_data.output_color = state.upscale_out.get();
+      draw_data.motion_vectors = state.mv_copy.get();
+      draw_data.depth_buffer = state.depth_copy.get();
+      draw_data.render_width = state.scene_w;
+      draw_data.render_height = state.scene_h;
+      draw_data.jitter_x = game_device_data.jitter_px[0];
+      draw_data.jitter_y = game_device_data.jitter_px[1];
+
+      const bool drawn = sr_it->second->Draw(instance_data, native_device_context, draw_data);
+
+      ID3D11RenderTargetView* restore_rtv = rtv.get();
+      native_device_context->OMSetRenderTargets(1, &restore_rtv, nullptr);
+      if (!drawn)
+      {
+#if DEVELOPMENT
+         if (!state.logged)
+         {
+            state.logged = true;
+            DiagLogF("UPSCALE: DLSS Draw() failed (%ux%u -> %ux%u)", state.scene_w, state.scene_h, out_w, out_h);
+         }
+#endif
+         return false;
+      }
+
+      // Hand the full size result to the engine: its composite now reads a 2560x1440
+      // texture and writes it 1:1, so its "upscale" degenerates into a plain copy.
+      ID3D11ShaderResourceView* replacement_srv = state.upscale_srv.get();
+      native_device_context->PSSetShaderResources(0, 1, &replacement_srv);
+      (*original_draw_dispatch_func)();
+      ID3D11ShaderResourceView* restore_srv = source_srv.get();
+      native_device_context->PSSetShaderResources(0, 1, &restore_srv);
+
+      state.captured = false;
+
+      char sr_buffer[256];
+      sprintf_s(sr_buffer, "SR: DLSS upscaling the final composite (%ux%u -> %ux%u)", state.scene_w, state.scene_h, out_w, out_h);
+      SrLog(6, "%s", sr_buffer);
+#if DEVELOPMENT
+      if (!state.logged)
+      {
+         state.logged = true;
+         DiagLogF("UPSCALE: DLSS running (%ux%u -> %ux%u) on the final composite pass", state.scene_w, state.scene_h, out_w, out_h);
+      }
+#endif
+      return true;
+   }
+
    // The replaced TAA shader has already been written to leave normalised depth in SV_Target2,
    // so all this needs to do is run the original draw and then hand the result to NGX.
    // Returns true when everything ran, in which case the caller must not let the draw happen again.
@@ -428,10 +1565,16 @@ public:
       // The replacement shader writes motion vectors into SV_Target1 (the old TAA history
       // colour target), so that resource is reused as the DLSS motion vector input.
 
+      // Stage 2: the engine renders the scene at "resolution_type" (1600x900 for the
+      // Quality-like preset) and presents into a 2560x1440 window, so DLSS has to
+      // upscale from the scene size to the output size.
+      const UINT out_w = (UINT)device_data.output_resolution.x;
+      const UINT out_h = (UINT)device_data.output_resolution.y;
+
       SR::SettingsData settings_data;
-      settings_data.output_width = scene_w;
-      settings_data.output_height = scene_h;
-      settings_data.render_width = scene_w;   // stage 1: native resolution, DLAA-like
+      settings_data.output_width = (out_w != 0) ? out_w : scene_w;
+      settings_data.output_height = (out_h != 0) ? out_h : scene_h;
+      settings_data.render_width = scene_w;
       settings_data.render_height = scene_h;
       settings_data.dynamic_resolution = false;
       settings_data.hdr = true;
@@ -489,7 +1632,7 @@ public:
 
       const bool drawn = sr_it->second->Draw(instance_data, native_device_context, draw_data);
       if (drawn)
-         SrLog(4, "SR: DLSS is running (%ux%u, inverted depth, camera motion vectors)", scene_w, scene_h);
+         SrLog(4, "SR: DLSS is running (%ux%u -> %ux%u, inverted depth, camera motion vectors)", scene_w, scene_h, settings_data.output_width, settings_data.output_height);
       else
          SrLog(5, "SR: DLSS Draw() failed, is the output texture UAV capable?");
 
@@ -528,6 +1671,11 @@ public:
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
+#if DEVELOPMENT
+      // Cost split probe: measures the submit span and our own overhead per draw.
+      DiagDrawTimer diag_draw_timer;
+#endif
+
       // ---------------------------------------------------------------------
       // Sub-pixel jitter injection (see the comment above HaltonSeq).
       // D3D11 is a state machine, so the viewport we offset for the previous draw has
@@ -553,18 +1701,22 @@ public:
       }
 
       const bool is_graphics_draw = original_shader_hashes.HasAny(reshade::api::shader_stage::pixel) || original_shader_hashes.HasAny(reshade::api::shader_stage::vertex);
-      if (g_inject_jitter && is_graphics_draw && !is_custom_pass && !game_device_data.jitter_used_this_frame)
+      // Stage 2: the graph renders below the swapchain size, so every pass that runs at the
+      // graph size has to get the same sub-pixel offset (not just the first one), otherwise
+      // the buffers stop lining up and DLSS receives jitter it can't undo.
+      // NOTE: no depth stencil check on purpose. Every pass that writes at the graph size has
+      // to move by the same sub pixel offset, otherwise geometry shifts but the fullscreen
+      // post passes that sample it do not, which reads as flicker/misalignment. A uniform
+      // shift of the whole frame is exactly what DLSS' jitter compensation undoes.
+      if (g_inject_jitter && is_graphics_draw && !is_custom_pass)
       {
-         com_ptr<ID3D11DepthStencilView> scene_dsv;
-         native_device_context->OMGetRenderTargets(0, nullptr, &scene_dsv);
-         if (scene_dsv.get() != nullptr)
          {
             UINT vp_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
             D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
             native_device_context->RSGetViewports(&vp_count, viewports);
 
-            const unsigned int scene_w = (unsigned int)device_data.render_resolution.x;
-            const unsigned int scene_h = (unsigned int)device_data.render_resolution.y;
+            const unsigned int scene_w = (g_graph_width > 0) ? (unsigned int)g_graph_width : (unsigned int)device_data.render_resolution.x;
+            const unsigned int scene_h = (g_graph_height > 0) ? (unsigned int)g_graph_height : (unsigned int)device_data.render_resolution.y;
 
             if (vp_count == 1 &&
                 (unsigned int)viewports[0].Width == scene_w &&
@@ -606,6 +1758,41 @@ public:
       const bool diag_has_ps = original_shader_hashes.HasAny(reshade::api::shader_stage::pixel);
 
 #if DEVELOPMENT
+      // Plan A probe: append this draw to the frame dump while one is open. Queried
+      // state is cheap here (only runs for the one frame out of kPassDumpInterval).
+      {
+         const LONG frame_draw_index = InterlockedIncrement(&g_frame_draw_index) - 1;
+         if (g_pass_dump_file != nullptr)
+         {
+            com_ptr<ID3D11RenderTargetView> dump_rtvs[3];
+            com_ptr<ID3D11DepthStencilView> dump_dsv;
+            native_device_context->OMGetRenderTargets(3, &dump_rtvs[0], &dump_dsv);
+
+            com_ptr<ID3D11ShaderResourceView> dump_s0;
+            native_device_context->PSGetShaderResources(0, 1, &dump_s0);
+
+            UINT vp_count = 1;
+            D3D11_VIEWPORT vp = {};
+            native_device_context->RSGetViewports(&vp_count, &vp);
+
+            fprintf(g_pass_dump_file, "D %3ld ps=%08X vs=%08X p=%d",
+               (long)frame_draw_index,
+               diag_has_ps ? original_shader_hashes.pixel_shaders[0] : 0u,
+               original_shader_hashes.HasAny(reshade::api::shader_stage::vertex) ? original_shader_hashes.vertex_shaders[0] : 0u,
+               (int)cmd_list_data.is_primary);
+            PassDumpView(g_pass_dump_file, "rt0", dump_rtvs[0].get(), false);
+            PassDumpView(g_pass_dump_file, "rt1", dump_rtvs[1].get(), false);
+            PassDumpView(g_pass_dump_file, "rt2", dump_rtvs[2].get(), false);
+            PassDumpView(g_pass_dump_file, "ds", dump_dsv.get(), true);
+            PassDumpView(g_pass_dump_file, "s0", dump_s0.get(), false);
+            if (vp_count == 1)
+               fprintf(g_pass_dump_file, " vp=%.0fx%.0f+%.0f+%.0f", vp.Width, vp.Height, vp.TopLeftX, vp.TopLeftY);
+            fprintf(g_pass_dump_file, "%s\n", is_custom_pass ? " CUSTOM" : "");
+         }
+      }
+#endif
+
+#if DEVELOPMENT
       if (draw_index == 0)
       {
          DiagLogF("DIAG hook alive. primary=%d custom=%d render=%.0fx%.0f output=%.0fx%.0f",
@@ -619,13 +1806,54 @@ public:
          const uint32_t ps_hash = original_shader_hashes.pixel_shaders[0];
          std::lock_guard<std::mutex> lock(s_diag_mutex);
          if (s_seen_ps.size() < 300 && s_seen_ps.insert(ps_hash).second)
+         {
             DiagLogF("DIAG new ps %08X at draw %d", ps_hash, draw_index);
+
+            // Stage 2: every pass that writes more pixels than the scene is rendering at is a
+            // candidate for the engine's internal upscale (where DLSS has to run).
+            com_ptr<ID3D11RenderTargetView> probe_rtv;
+            native_device_context->OMGetRenderTargets(1, &probe_rtv, nullptr);
+            if (probe_rtv.get() != nullptr)
+            {
+               com_ptr<ID3D11Resource> rtv_resource;
+               probe_rtv->GetResource(&rtv_resource);
+               com_ptr<ID3D11Texture2D> rtv_texture;
+               if (rtv_resource.get() != nullptr && SUCCEEDED(rtv_resource->QueryInterface(&rtv_texture)))
+               {
+                  D3D11_TEXTURE2D_DESC rtv_desc = {};
+                  rtv_texture->GetDesc(&rtv_desc);
+                  {
+                     char probes[256];
+                     probes[0] = 0;
+                     ID3D11ShaderResourceView* raw_probe_srvs[4] = {};
+                     native_device_context->PSGetShaderResources(0, 4, raw_probe_srvs);
+                     for (int slot = 0; slot < 4; ++slot)
+                     {
+                        com_ptr<ID3D11ShaderResourceView> srv = AdoptComPtr(raw_probe_srvs[slot]);
+                        if (srv.get() == nullptr)
+                           continue;
+                        com_ptr<ID3D11Resource> srv_resource;
+                        srv->GetResource(&srv_resource);
+                        com_ptr<ID3D11Texture2D> srv_texture;
+                        if (srv_resource.get() == nullptr || FAILED(srv_resource->QueryInterface(&srv_texture)))
+                           continue;
+                        D3D11_TEXTURE2D_DESC srv_desc = {};
+                        srv_texture->GetDesc(&srv_desc);
+                        char temp[64];
+                        sprintf_s(temp, " s%d=%ux%u", slot, srv_desc.Width, srv_desc.Height);
+                        strcat_s(probes, temp);
+                     }
+                     DiagLogF("DIAG pass ps %08X rtv %ux%u%s", ps_hash, rtv_desc.Width, rtv_desc.Height, probes);
+                  }
+               }
+            }
+         }
       }
 
       if (diag_has_ps && original_shader_hashes.Contains(taa_ps_hash, reshade::api::shader_stage::pixel))
       {
          const int hit = ++s_taa_hits;
-         if (hit <= 3 || (hit % 15) == 0)
+         if (g_taa_dump && hit <= 3)
          {
             com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
             com_ptr<ID3D11DepthStencilView> dsv;
@@ -693,7 +1921,24 @@ public:
       // Cache this frame's camera basis. The shader reads the "current" camera straight
       // from the engine's own cbuffer, but the previous frame can't be recovered from the
       // GPU, so it is carried over to the next frame through Luma's instance cbuffer.
+#if DEVELOPMENT
+      // Remember which buffer the TAA pass reads slot 0 from, so the upload probe can
+      // recognise it (the draw happens after the upload, so it is learned one frame late).
       if (diag_has_ps && original_shader_hashes.Contains(taa_ps_hash, reshade::api::shader_stage::pixel))
+      {
+         com_ptr<ID3D11Buffer> probe_cb;
+         com_ptr<ID3D11DeviceContext1> probe_ctx1;
+         native_device_context->QueryInterface(&probe_ctx1);
+         UINT probe_first = 0, probe_num = 0;
+         if (probe_ctx1.get() != nullptr)
+            probe_ctx1->PSGetConstantBuffers1(0, 1, &probe_cb, &probe_first, &probe_num);
+         else
+            native_device_context->PSGetConstantBuffers(0, 1, &probe_cb);
+         g_cam_cb_native = (LONG64)(uintptr_t)probe_cb.get();
+      }
+#endif
+
+      if (g_cam_readback && diag_has_ps && original_shader_hashes.Contains(taa_ps_hash, reshade::api::shader_stage::pixel))
       {
          std::vector<float> cam_data;
          UINT cam_first = 0, cam_num = 0;
@@ -708,12 +1953,22 @@ public:
       }
 
       // ---------------------------------------------------------------------
-      // Super resolution takeover of the TAA pass.
+      // Stage 2: the TAA pass now only feeds the final upscale.
       // ---------------------------------------------------------------------
       if (diag_has_ps && original_shader_hashes.Contains(taa_ps_hash, reshade::api::shader_stage::pixel))
       {
-         if (RunSuperResolution(native_device, native_device_context, device_data, game_device_data, original_draw_dispatch_func))
-            return DrawOrDispatchOverrideType::Replaced; // Draw already ran, DLSS overwrote its output
+         // Runs the engine's draw with the replacement shader (colour + MVs + depth) and
+         // mirrors the two auxiliary targets before the render target pool recycles them.
+         if (CaptureUpscaleInputs(native_device, native_device_context, game_device_data, original_draw_dispatch_func))
+            return DrawOrDispatchOverrideType::Replaced;
+      }
+
+      // The engine's own "graph size -> swapchain size" blit, hijacked to run DLSS instead.
+      static const uint32_t final_composite_ps_hash = 0xC0858664;
+      if (diag_has_ps && original_shader_hashes.Contains(final_composite_ps_hash, reshade::api::shader_stage::pixel))
+      {
+         if (RunFinalUpscale(native_device, native_device_context, device_data, game_device_data, original_draw_dispatch_func))
+            return DrawOrDispatchOverrideType::Replaced;
       }
 
       return DrawOrDispatchOverrideType::None; // Don't cancel the original draw call
@@ -721,6 +1976,92 @@ public:
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
       auto& game_device_data = GetGameDeviceData(device_data);
+
+#if DEVELOPMENT
+      // Frame time average, so the stage 2 resolution drop can be measured from the log.
+      {
+         static LARGE_INTEGER s_frequency = {};
+         static LARGE_INTEGER s_previous = {};
+         static double s_total_seconds = 0.0;
+         static int s_frames = 0;
+         if (s_frequency.QuadPart == 0)
+            QueryPerformanceFrequency(&s_frequency);
+         LARGE_INTEGER now = {};
+         QueryPerformanceCounter(&now);
+         if (s_previous.QuadPart != 0)
+         {
+            s_total_seconds += (double)(now.QuadPart - s_previous.QuadPart) / (double)s_frequency.QuadPart;
+            ++s_frames;
+            if (s_frames >= 120)
+            {
+               DiagLogF("PERF: %.2f ms avg over %d frames (%.1f fps), render %ux%u out %ux%u", s_total_seconds * 1000.0 / s_frames, s_frames,
+                  (double)s_frames / s_total_seconds, (unsigned)device_data.render_resolution.x, (unsigned)device_data.render_resolution.y,
+                  (unsigned)device_data.output_resolution.x, (unsigned)device_data.output_resolution.y);
+               s_total_seconds = 0.0;
+               s_frames = 0;
+            }
+         }
+         s_previous = now;
+      }
+#endif
+
+#if DEVELOPMENT
+      // Cost split probe: fold this frame into a 120 frame average so it reports on the
+      // same cadence as PERF.
+      {
+         if (g_cost_freq.QuadPart == 0)
+            QueryPerformanceFrequency(&g_cost_freq);
+         const double freq = (double)g_cost_freq.QuadPart;
+         static double s_submit_sum = 0.0;
+         static double s_hook_sum = 0.0;
+         static long s_draw_sum = 0;
+         static int s_cost_frames = 0;
+
+         if (g_cost_draws > 0)
+         {
+            s_submit_sum += (double)(g_cost_last_qpc - g_cost_first_qpc) * 1000.0 / freq;
+            s_hook_sum += (double)g_cost_hook_qpc * 1000.0 / freq;
+            s_draw_sum += g_cost_draws;
+            ++s_cost_frames;
+         }
+         g_cost_draws = 0;
+         g_cost_hook_qpc = 0;
+         g_cost_first_qpc = 0;
+         g_cost_last_qpc = 0;
+
+         if (s_cost_frames >= 120)
+         {
+            DiagLogF("COST: %.0f draws/frame, submit %.2f ms, our hook %.2f ms over %d frames",
+               (double)s_draw_sum / (double)s_cost_frames, s_submit_sum / (double)s_cost_frames,
+               s_hook_sum / (double)s_cost_frames, s_cost_frames);
+            DiagLogF("CBUPD: update=%ld (hits %ld, %ld KB) map=%ld (hits %ld) taa_cb=%p",
+               (long)g_cb_update_calls, (long)g_cb_update_hits, (long)g_cb_update_bytes,
+               (long)g_cb_map_calls, (long)g_cb_map_hits, (void*)g_cam_cb_native);
+            s_submit_sum = 0.0;
+            s_hook_sum = 0.0;
+            s_draw_sum = 0;
+            s_cost_frames = 0;
+         }
+      }
+#endif
+
+#if DEVELOPMENT
+      if (g_probe_mode > 0)
+      ProbeFlushEntries();
+      FlushViewSizeStats();
+#endif
+
+#if DEVELOPMENT
+      // Plan A probe: frame boundary for the pass dump. Opened here so the draws that
+      // follow land in the file (the engine builds and draws the whole graph between two
+      // presents) and closed at the next present.
+      if (g_pass_dump_file != nullptr)
+         PassDumpEnd();
+      else if ((g_pass_frame_id % kPassDumpInterval) == 0)
+         PassDumpBegin();
+      g_frame_draw_index = 0;
+      ++g_pass_frame_id;
+#endif
 
       game_device_data.has_drawn_tonemap = false;
       device_data.has_drawn_main_post_processing = true;
@@ -766,6 +2107,30 @@ public:
             if (fscanf_s(sr_toggle, "%d", &value) == 1)
                g_enable_sr = (value != 0);
             fclose(sr_toggle);
+         }
+
+#if DEVELOPMENT
+         EngineSettings::Tick(device_data.output_resolution.x, device_data.output_resolution.y);
+#endif
+         // Cost probe switches (see g_cam_readback / g_taa_dump).
+         {
+            FILE* cam_file = nullptr;
+            if (fopen_s(&cam_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\camread.txt", "r") == 0 && cam_file != nullptr)
+            {
+               int value = 1;
+               if (fscanf_s(cam_file, "%d", &value) == 1)
+                  g_cam_readback = (value != 0);
+               fclose(cam_file);
+            }
+
+            FILE* taa_file = nullptr;
+            if (fopen_s(&taa_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\taadump.txt", "r") == 0 && taa_file != nullptr)
+            {
+               int value = 0;
+               if (fscanf_s(taa_file, "%d", &value) == 1)
+                  g_taa_dump = (value != 0);
+               fclose(taa_file);
+            }
          }
       }
    }

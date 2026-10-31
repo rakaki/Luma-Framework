@@ -592,6 +592,10 @@
   <ItemGroup>
     <ClCompile Include="..\..\Core\unity_build.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="..\..\External\reshade\deps\minhook\src\buffer.c" />
+    <ClCompile Include="..\..\External\reshade\deps\minhook\src\hook.c" />
+    <ClCompile Include="..\..\External\reshade\deps\minhook\src\trampoline.c" />
+    <ClCompile Include="..\..\External\reshade\deps\minhook\src\hde\hde64.c" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />
