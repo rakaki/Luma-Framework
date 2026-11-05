@@ -425,6 +425,7 @@ namespace
 
    // DLSS render preset selection (maps to NVSDK_NGX_DLSS_Hint_Render_Preset values)
    unsigned int dlss_render_preset = 0; // NVSDK_NGX_DLSS_Hint_Render_Preset_Default
+   float fsr_sharpness = 0.5f; // RCAS strength handed to FSR (0 = neutral, 1 = maximum)
 
    const char* sr_game_tooltip = "";
 #endif // ENABLE_SR
@@ -2883,6 +2884,14 @@ namespace
                device_data.sr_implementations_instances.erase(sr_implementation.first);
             }
          }
+      }
+      // Diagnostic: which SR backends survived initialisation (ENABLE_FIDELITY_SK work)
+      for (const auto& sr_instance : device_data.sr_implementations_instances)
+      {
+         const char* sr_name = (sr_instance.first == SR::Type::DLSS) ? "DLSS" : ((sr_instance.first == SR::Type::FSR) ? "FSR 3" : "other");
+         char sr_buffer[128];
+         sprintf_s(sr_buffer, "[Luma] SR: backend available: %s", sr_name);
+         reshade::log::message(reshade::log::level::info, sr_buffer);
       }
       if (device_data.sr_type == SR::Type::None)
       {
@@ -14329,6 +14338,17 @@ namespace
 
                   ImGui::EndCombo();
                }
+               if (sr_type == SR::Type::FSR)
+               {
+                  if (ImGui::SliderFloat("FSR Sharpness", &fsr_sharpness, 0.f, 1.f, "%.2f"))
+                  {
+                     reshade::set_config_value(runtime, NAME, "FSRSharpness", fsr_sharpness);
+                  }
+                  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                  {
+                     ImGui::SetTooltip("RCAS sharpening applied after FSR upscaling. FSR is noticeably softer than DLSS without it.\n0 = no sharpening, 1 = maximum.");
+                  }
+               }
             }
 
             // Init the new SR if the selection changed.
@@ -16216,6 +16236,9 @@ void Init(bool async)
       int dlss_render_preset_i = static_cast<int>(dlss_render_preset);
       reshade::get_config_value(runtime, NAME, "DLSSRenderPreset", dlss_render_preset_i);
       dlss_render_preset = static_cast<unsigned int>(dlss_render_preset_i);
+
+      reshade::get_config_value(runtime, NAME, "FSRSharpness", fsr_sharpness);
+      fsr_sharpness = std::clamp(fsr_sharpness, 0.f, 1.f);
 #endif
       int display_mode_i = int(cb_luma_global_settings.DisplayMode);
       reshade::get_config_value(runtime, NAME, "DisplayMode", display_mode_i);
