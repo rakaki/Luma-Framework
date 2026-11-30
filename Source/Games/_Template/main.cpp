@@ -3614,6 +3614,14 @@ static bool SnapshotJitRef(float* out)
 // "pending" for one frame and only published when the next candidate matches it. The rest of the
 // time the previous reference stays live, which is exactly what the delivery content check needs.
 constexpr float kRefJumpPct = 0.02f;
+// 66: the threshold has to be measured against real camera motion before it can be trusted, so
+// it is a Binaries/refjump.txt knob (percent, "2.0" = 2%, "0" or "100" = gate off) that the
+// release cfg block re-reads every 20 frames. The histogram next to it is what says how far a
+// candidate sits from the live reference: at rest the true reference lands in bucket 0 and the
+// foreign-camera blocks in the last one; while the camera turns the mass tells us the actual
+// per-frame rate, which is the number the gate has to sit above.
+static volatile LONG g_jit_ref_jump_x1e4 = 200;
+static volatile LONG g_jit_ref_dhist[6] = {};
 static float         g_jit_ref_pending[16] = {};
 static volatile LONG g_jit_ref_pending_valid = 0;
 static volatile LONG g_jit_ref_pending_frame = -1;
@@ -3641,7 +3649,14 @@ static bool AdoptJitRef(const float* cand, LONG frame)
    {
       float prev[16];
       SnapshotJitRef(prev);
-      if (RefMaxDelta(cand, prev) > kRefJumpPct)
+      const float d = RefMaxDelta(cand, prev);
+      {
+         const int b = (d <= 0.005f) ? 0 : (d <= 0.02f) ? 1 : (d <= 0.05f) ? 2
+                     : (d <= 0.20f) ? 3 : (d <= 0.50f) ? 4 : 5;
+         InterlockedIncrement(&g_jit_ref_dhist[b]);
+      }
+      const float jump_pct = (float)g_jit_ref_jump_x1e4 * 1e-4f;
+      if (d > jump_pct)
       {
          float pending[16];
          const bool have_pending = (g_jit_ref_pending_valid != 0);
@@ -3650,7 +3665,7 @@ static bool AdoptJitRef(const float* cand, LONG frame)
          // Confirmation has to come from a later frame: several maps of one frame can all adopt
          // the same wrong block, and those must not count as two independent witnesses.
          const bool later_frame = (frame != (LONG)g_jit_ref_pending_frame);
-         if (!have_pending || !later_frame || RefMaxDelta(cand, pending) > kRefJumpPct)
+         if (!have_pending || !later_frame || RefMaxDelta(cand, pending) > jump_pct)
          {
             memcpy(g_jit_ref_pending, cand, 64);
             InterlockedExchange(&g_jit_ref_pending_frame, frame);
@@ -8445,6 +8460,20 @@ public:
                }
                fclose(mat_toggle);
             }
+            // 66: jump threshold for the reference adoption, in percent. Read here so one boot can
+            // A/B "2.0" against gate-off "100" while the camera is actually moving.
+            FILE* jump_toggle = nullptr;
+            if (fopen_s(&jump_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\refjump.txt", "r") == 0 && jump_toggle != nullptr)
+            {
+               float pct = 2.0f;
+               if (fscanf_s(jump_toggle, "%f", &pct) == 1 && pct >= 0.0f)
+               {
+                  if (pct > 100.0f)
+                     pct = 100.0f;
+                  InterlockedExchange(&g_jit_ref_jump_x1e4, (LONG)(pct * 10000.0f + 0.5f));
+               }
+               fclose(jump_toggle);
+            }
          }
 
          // The release build has no diag trace, so the only proof that the patch is live has to
@@ -8463,7 +8492,7 @@ public:
             // ref is the reference matrix length (>0 proves the readback ran), active is the
             // offset that was applied on the frame just rendered.
             {
-               char jit_buffer[256];
+               char jit_buffer[384];
                const int jit_active = (g_matjit_px[0] != 0.0f || g_matjit_px[1] != 0.0f) ? 1 : 0;
                const LONG jit_writes = InterlockedExchange(&g_ref38_written, 0);
                // 65: torn = reader attempts that overlapped a reference publish and were retried.
@@ -8472,9 +8501,18 @@ public:
                const LONG jit_spins = InterlockedExchange(&g_jit_ref_spins, 0);
                const LONG jit_refused = InterlockedExchange(&g_jit_ref_refused, 0);
                const LONG jit_jumps = InterlockedExchange(&g_jit_ref_jumps, 0);
-               sprintf_s(jit_buffer, "[Luma] SR: jit mode=%ld writes=%ld moved=%ld active=%d ref=%ld torn=%ld spins=%ld jrej=%ld jjmp=%ld",
+               // 66: distance from the live reference, in half-decade buckets (0.5 / 2 / 5 / 20 /
+               // 50 / above), plus the threshold actually in force in hundredths of a percent.
+               LONG d0 = InterlockedExchange(&g_jit_ref_dhist[0], 0);
+               LONG d1 = InterlockedExchange(&g_jit_ref_dhist[1], 0);
+               LONG d2 = InterlockedExchange(&g_jit_ref_dhist[2], 0);
+               LONG d3 = InterlockedExchange(&g_jit_ref_dhist[3], 0);
+               LONG d4 = InterlockedExchange(&g_jit_ref_dhist[4], 0);
+               LONG d5 = InterlockedExchange(&g_jit_ref_dhist[5], 0);
+               sprintf_s(jit_buffer, "[Luma] SR: jit mode=%ld writes=%ld moved=%ld active=%d ref=%ld torn=%ld spins=%ld jrej=%ld jjmp=%ld jp=%ld d=%ld,%ld,%ld,%ld,%ld,%ld",
                   (long)g_matjit_mode, (long)jit_writes, (long)g_cam_moved_frame, jit_active,
-                  (long)g_taa_cb_len, (long)jit_torn, (long)jit_spins, (long)jit_refused, (long)jit_jumps);
+                  (long)g_taa_cb_len, (long)jit_torn, (long)jit_spins, (long)jit_refused, (long)jit_jumps,
+                  (long)g_jit_ref_jump_x1e4, d0, d1, d2, d3, d4, d5);
                reshade::log::message(reshade::log::level::info, jit_buffer);
             }
             // 44: the sticky delivery has to be verifiable in a release build, which has no diag
