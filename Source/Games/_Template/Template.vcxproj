@@ -50,6 +50,9 @@
   <PropertyGroup>
     <!-- Packaging defaults to off; enable via Project Properties -> Luma Properties -> Package after build. -->
     <LumaPackage>false</LumaPackage>
+    <!-- Same toggles the shipped addon was built with (DLSS + FSR3.1). -->
+    <UseLumaNGX>true</UseLumaNGX>
+    <UseLumaFSR>true</UseLumaFSR>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Development-Debug|x64'" Label="Configuration">
@@ -592,10 +595,23 @@
   <ItemGroup>
     <ClCompile Include="..\..\Core\unity_build.cpp" />
     <ClCompile Include="main.cpp" />
-    <ClCompile Include="..\..\External\reshade\deps\minhook\src\buffer.c" />
-    <ClCompile Include="..\..\External\reshade\deps\minhook\src\hook.c" />
-    <ClCompile Include="..\..\External\reshade\deps\minhook\src\trampoline.c" />
-    <ClCompile Include="..\..\External\reshade\deps\minhook\src\hde\hde64.c" />
+    <!-- MinHook is plain C: the project wide forced include (a HLSL header) must not reach it. -->
+    <ClCompile Include="..\..\External\reshade\deps\minhook\src\buffer.c">
+      <ForcedIncludeFiles></ForcedIncludeFiles>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="..\..\External\reshade\deps\minhook\src\hook.c">
+      <ForcedIncludeFiles></ForcedIncludeFiles>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="..\..\External\reshade\deps\minhook\src\trampoline.c">
+      <ForcedIncludeFiles></ForcedIncludeFiles>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="..\..\External\reshade\deps\minhook\src\hde\hde64.c">
+      <ForcedIncludeFiles></ForcedIncludeFiles>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />

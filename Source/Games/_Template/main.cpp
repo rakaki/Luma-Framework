@@ -442,6 +442,319 @@ static void ProbeFlushEntries()
 // ---------------------------------------------------------------------------
 #include "../../External/reshade/deps/minhook/include/MinHook.h"
 
+// ---------------------------------------------------------------------------
+// Dev automation: DirectInput8 keystroke injection ("sr_input.txt").
+//
+// SendInput is filtered by this game (it reads DirectInput8 directly), so the only
+// reliable place to add a press is inside IDirectInputDevice8::GetDeviceState.
+// dinput8.dll is loaded by name at runtime, so loading it ourselves first and then
+// patching the export catches whatever handle the game gets later. From there:
+//   DirectInput8Create -> IDirectInput8::CreateDevice (vtable 3)
+//                      -> IDirectInputDevice8::GetDeviceState (vtable 9)
+// The whole feature is dormant unless "sr_input.txt" sits next to the exe, so the
+// shipped build has no side effects. Script format, one command per line:
+//   wait <ms>              advance the clock
+//   key <name> [hold_ms]   press for hold_ms (default 100, clock advances by hold+50)
+// ---------------------------------------------------------------------------
+namespace sr_input
+{
+struct Step
+{
+   unsigned at_ms;
+   unsigned char dik;
+   unsigned hold_ms;
+};
+struct KeyName
+{
+   const char* name;
+   unsigned char dik;
+};
+typedef HRESULT(WINAPI* GetDeviceStateFn)(void*, DWORD, void*);
+struct DeviceHook
+{
+   void* vtable;
+   GetDeviceStateFn original;
+};
+
+static const KeyName kKeys[] = {
+   {"esc", 0x01}, {"1", 0x02}, {"2", 0x03}, {"3", 0x04}, {"4", 0x05}, {"5", 0x06},
+   {"6", 0x07}, {"7", 0x08}, {"8", 0x09}, {"9", 0x0A}, {"0", 0x0B}, {"back", 0x0E},
+   {"tab", 0x0F}, {"q", 0x10}, {"w", 0x11}, {"e", 0x12}, {"r", 0x13}, {"t", 0x14},
+   {"y", 0x15}, {"u", 0x16}, {"i", 0x17}, {"o", 0x18}, {"p", 0x19}, {"lctrl", 0x1D},
+   {"enter", 0x1C}, {"a", 0x1E}, {"s", 0x1F}, {"d", 0x20}, {"f", 0x21}, {"g", 0x22},
+   {"h", 0x23}, {"j", 0x24}, {"k", 0x25}, {"l", 0x26}, {"lshift", 0x2A}, {"z", 0x2C},
+   {"x", 0x2D}, {"c", 0x2E}, {"v", 0x2F}, {"b", 0x30}, {"n", 0x31}, {"m", 0x32},
+   {"space", 0x39}, {"f1", 0x3B}, {"f2", 0x3C}, {"f3", 0x3D}, {"f4", 0x3E}, {"f5", 0x3F},
+   {"up", 0xC8}, {"left", 0xCB}, {"right", 0xCD}, {"down", 0xD0},
+};
+
+static const int kMaxSteps = 512;
+static Step s_steps[kMaxSteps] = {};
+static int s_step_count = 0;
+static int s_next_step = 0;
+static bool s_keyboard_probe_logged = false;
+static ULONGLONG s_t0 = 0;
+static unsigned char s_held[256] = {};
+static ULONGLONG s_release_at[256] = {};
+
+static DeviceHook s_device_hooks[8] = {};
+static int s_device_hook_count = 0;
+static void* s_patched_di_vtable = nullptr;
+
+static void BuildExePath(char* out, size_t size, const char* name)
+{
+   char exe[MAX_PATH] = {};
+   GetModuleFileNameA(nullptr, exe, MAX_PATH);
+   char* slash = strrchr(exe, '\\');
+   if (slash != nullptr)
+      *(slash + 1) = '\0';
+   sprintf_s(out, size, "%s%s", exe, name);
+}
+
+static void Log(const char* fmt, ...)
+{
+   char path[MAX_PATH] = {};
+   BuildExePath(path, sizeof(path), "sr_input_log.txt");
+   FILE* file = nullptr;
+   if (fopen_s(&file, path, "a") != 0 || file == nullptr)
+      return;
+   va_list args;
+   va_start(args, fmt);
+   vfprintf(file, fmt, args);
+   va_end(args);
+   fputc('\n', file);
+   fclose(file);
+}
+
+static bool PatchVTable(void* object, int index, void* detour, void** original)
+{
+   if (object == nullptr)
+      return false;
+   void** vtable = *(void***)object;
+   DWORD old_protect = 0;
+   if (!VirtualProtect(&vtable[index], sizeof(void*), PAGE_EXECUTE_READWRITE, &old_protect))
+      return false;
+   if (original != nullptr)
+      *original = vtable[index];
+   vtable[index] = detour;
+   VirtualProtect(&vtable[index], sizeof(void*), old_protect, &old_protect);
+   return true;
+}
+
+// The clock starts on the first keyboard poll, not at addon load: the game only
+// reads the keyboard once it is ready for input, which keeps "wait" values stable.
+static void AdvanceScript(ULONGLONG now)
+{
+   if (s_t0 == 0)
+   {
+      s_t0 = now;
+      Log("clock started on first keyboard GetDeviceState");
+   }
+   const ULONGLONG elapsed = now - s_t0;
+   while (s_next_step < s_step_count && s_steps[s_next_step].at_ms <= elapsed)
+   {
+      const Step& step = s_steps[s_next_step];
+      s_held[step.dik] = 1;
+      s_release_at[step.dik] = now + step.hold_ms;
+      Log("t=%llums press dik 0x%02X hold %ums", (unsigned long long)elapsed, (unsigned)step.dik, step.hold_ms);
+      ++s_next_step;
+   }
+}
+
+static HRESULT WINAPI GetDeviceStateDetour(void* self, DWORD cb_data, void* data)
+{
+   GetDeviceStateFn original = nullptr;
+   if (self != nullptr)
+   {
+      void* vtable = *(void***)self;
+      for (int i = 0; i < s_device_hook_count; ++i)
+         if (s_device_hooks[i].vtable == vtable)
+         {
+            original = s_device_hooks[i].original;
+            break;
+         }
+   }
+   const HRESULT hr = original != nullptr ? original(self, cb_data, data) : E_FAIL;
+   if (FAILED(hr) || data == nullptr || cb_data != 256) // 256 bytes == DISCL_KEYBOARD
+      return hr;
+
+   if (!s_keyboard_probe_logged)
+   {
+      s_keyboard_probe_logged = true;
+      Log("keyboard device seen (device %p)", self);
+   }
+
+   const ULONGLONG now = GetTickCount64();
+   AdvanceScript(now);
+   for (int i = 0; i < 256; ++i)
+   {
+      if (!s_held[i])
+         continue;
+      if (now >= s_release_at[i])
+      {
+         s_held[i] = 0;
+         continue;
+      }
+      ((unsigned char*)data)[i] |= 0x80; // DI8 keyboard: high bit == pressed
+   }
+   return hr;
+}
+
+typedef HRESULT(WINAPI* CreateDeviceFn)(void*, const void*, void**, void*);
+static CreateDeviceFn s_create_device_original = nullptr;
+
+static HRESULT WINAPI CreateDeviceDetour(void* self, const void* rguid, void** device, void* outer)
+{
+   const HRESULT hr = s_create_device_original(self, rguid, device, outer);
+   if (SUCCEEDED(hr) && device != nullptr && *device != nullptr)
+   {
+      void* vtable = *(void***)*device;
+      bool known = false;
+      for (int i = 0; i < s_device_hook_count; ++i)
+         if (s_device_hooks[i].vtable == vtable)
+            known = true;
+      if (!known && s_device_hook_count < (int)(sizeof(s_device_hooks) / sizeof(s_device_hooks[0])))
+      {
+         DeviceHook& hook = s_device_hooks[s_device_hook_count];
+         hook.vtable = vtable;
+         hook.original = nullptr;
+         if (PatchVTable(*device, 9, (void*)&GetDeviceStateDetour, (void**)&hook.original))
+         {
+            ++s_device_hook_count;
+            Log("device %p vtable %p patched (GetDeviceState)", *device, vtable);
+         }
+         else
+         {
+            Log("device %p vtable %p patch FAILED", *device, vtable);
+         }
+      }
+   }
+   return hr;
+}
+
+typedef HRESULT(WINAPI* DirectInput8CreateFn)(HINSTANCE, DWORD, const void*, void**, void*);
+static DirectInput8CreateFn s_create_original = nullptr;
+
+static HRESULT WINAPI DirectInput8CreateDetour(HINSTANCE instance, DWORD version, const void* riid, void** out, void* outer)
+{
+   const HRESULT hr = s_create_original(instance, version, riid, out, outer);
+   if (SUCCEEDED(hr) && out != nullptr && *out != nullptr)
+   {
+      void* vtable = *(void***)*out;
+      if (s_patched_di_vtable != vtable)
+      {
+         if (PatchVTable(*out, 3, (void*)&CreateDeviceDetour, (void**)&s_create_device_original))
+         {
+            s_patched_di_vtable = vtable;
+            Log("IDirectInput8 %p vtable %p patched (CreateDevice)", *out, vtable);
+         }
+         else
+         {
+            Log("IDirectInput8 %p vtable %p patch FAILED", *out, vtable);
+         }
+      }
+   }
+   return hr;
+}
+
+static unsigned char FindKey(const char* name)
+{
+   for (const KeyName& key : kKeys)
+      if (_stricmp(key.name, name) == 0)
+         return key.dik;
+   return 0;
+}
+
+static bool LoadScript()
+{
+   char path[MAX_PATH] = {};
+   FILE* file = nullptr;
+   BuildExePath(path, sizeof(path), "sr_input.txt");
+   if (fopen_s(&file, path, "r") != 0 || file == nullptr)
+      return false;
+   Log("script loaded from %s", path);
+
+   char line[256] = {};
+   unsigned cursor = 0;
+   while (fgets(line, sizeof(line), file) != nullptr)
+   {
+      char* comment = strchr(line, '#');
+      if (comment != nullptr)
+         *comment = '\0';
+      char command[64] = {};
+      if (sscanf_s(line, "%63s", command, (unsigned)sizeof(command)) != 1)
+         continue;
+      if (_stricmp(command, "wait") == 0)
+      {
+         unsigned ms = 0;
+         if (sscanf_s(line, "%*s %u", &ms) == 1)
+            cursor += ms;
+      }
+      else if (_stricmp(command, "key") == 0)
+      {
+         char name[64] = {};
+         unsigned hold = 100;
+         if (sscanf_s(line, "%*s %63s %u", name, (unsigned)sizeof(name), &hold) < 1)
+            continue;
+         const unsigned char dik = FindKey(name);
+         if (dik == 0)
+         {
+            Log("script: unknown key '%s'", name);
+            continue;
+         }
+         if (s_step_count < kMaxSteps)
+         {
+            s_steps[s_step_count].at_ms = cursor;
+            s_steps[s_step_count].dik = dik;
+            s_steps[s_step_count].hold_ms = hold;
+            ++s_step_count;
+            cursor += hold + 50;
+         }
+      }
+      else
+      {
+         Log("script: unknown command '%s'", command);
+      }
+   }
+   fclose(file);
+   Log("script parsed: %d steps", s_step_count);
+   return s_step_count > 0;
+}
+
+static void Install()
+{
+   if (!LoadScript())
+      return; // no script -> the feature stays completely off
+
+   const HMODULE dinput8 = LoadLibraryA("dinput8.dll");
+   if (dinput8 == nullptr)
+   {
+      Log("LoadLibrary(dinput8.dll) failed (%lu)", GetLastError());
+      return;
+   }
+   void* target = (void*)GetProcAddress(dinput8, "DirectInput8Create");
+   if (target == nullptr)
+   {
+      Log("GetProcAddress(DirectInput8Create) failed");
+      return;
+   }
+   const MH_STATUS init = MH_Initialize();
+   if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED)
+   {
+      Log("MinHook init failed (%d)", (int)init);
+      return;
+   }
+   if (MH_CreateHook(target, (void*)&DirectInput8CreateDetour, (void**)&s_create_original) != MH_OK ||
+       MH_EnableHook(target) != MH_OK)
+   {
+      Log("hook at %p failed, input injection disabled", target);
+      s_create_original = nullptr;
+      return;
+   }
+   Log("DirectInput8Create hooked at %p, %d script steps armed", target, s_step_count);
+}
+} // namespace sr_input
+
 struct ViewSizeArg
 {
    uint32_t width;
@@ -484,6 +797,20 @@ static float s_applied_scale = 0.0f;          // scale the graph was last built 
 // for the new render size (see RecreateSrInstance). "live_apply.txt" holding 0 turns
 // it back into the old restart-only behaviour.
 static bool s_live_apply_enabled = true;
+
+// HDR panel parameters (handoff 37, section 3). Stored and persisted by the addon itself:
+// Luma's own ScenePaperWhite load is not dependable here (the same ini reads back as 203,
+// 365 or 390 depending on when the branch at core.hpp:14428 runs), so once the values are
+// ours they stay ours. They reach the replacement composite shader in a 2x1 RGBA32F bound
+// at t1, one pixel per pair of parameters, refreshed every frame (change is instant).
+// 0 / 1.0 mean "not loaded yet": the defaults are taken from Luma once, then from the ini.
+static float s_hdr_paper_white = 0.f;   // nits, scene 1.0 lands here in HDR mode
+static float s_hdr_peak_white = 0.f;    // nits, recorded only (no rolloff yet)
+static float s_hdr_contrast = 1.f;      // pow(c / 0.18, contrast) * 0.18, 1 = off
+static float s_hdr_gamma = 1.f;         // pow(c, 1 / gamma), 1 = off
+static int s_hdr_tonemap = 0;           // highlight curve: 0 none, 1 Reinhard, 2 ACES, 3 Hable, 4 GT
+static const char* const s_hdr_tonemap_names = "Off\0Reinhard\0ACES\0Hable\0GT\0";
+static const char* const s_hdr_config_section = "Luma HDR";
 
 static void WriteSrRateFile(float scale)
 {
@@ -1577,8 +1904,8 @@ static void ApplyCameraMatrixJitter(void* base, uint64_t size, uint64_t handle)
       mode == 17 || mode == 18 || mode == 19 || mode == 20 || mode == 21 || mode == 22 ||
       mode == 23 || mode == 24 || mode == 25 || mode == 26 || mode == 27 || mode == 28 ||
       mode == 29 || mode == 30 || mode == 31 || mode == 32 || mode == 33 || mode == 34 ||
-      mode == 35 || mode == 36 || mode == 37 || mode == 38 || mode == 40)
-      return;
+      mode == 35 || mode == 36 || mode == 37 || mode == 38 || mode >= 39)
+      return;   // 39..46 are aliases of 38, so the blind scan has to stay out of their way too
 
    // Prefer the layout learned for the scene that is actually loaded; the offline table is
    // only a fallback for when nothing has been learned yet.
@@ -3222,15 +3549,397 @@ static void LogRefProbe(void)
 // the storage order it had. No structural detector, which is what rejected these blocks before.
 constexpr int kRefWindow = 60;
 
-static float ScoreAgainstRefWindow(const float* block, bool transposed)
+// 65: the reference matrix is written once per frame by whichever recording thread gets there
+// first and read by all of them while they build ref+shift, with no synchronisation at all. A
+// 64 byte memcpy tears, and PatchRefBlock then overwrites a whole engine block with the torn
+// view projection - which is exactly the black wall / rotated frame of 63/64. Publish it through
+// a seqlock instead: writers serialise so their byte copies never interleave, readers copy one
+// generation and retry when the counter moved under them. Readers never take the lock, so the
+// ~1e5 lookups a frame cost a volatile read each; the 64 byte copy happens once per frame per
+// caller that caches (StickyShiftCached) or once per written block.
+static float         g_jit_ref[16] = {};
+static volatile LONG g_jit_ref_seq = 0;    // odd = a writer is copying
+static volatile LONG g_jit_ref_lock = 0;   // single writer gate
+static volatile LONG g_jit_ref_tears = 0;  // reader/writer overlaps that were retried
+static volatile LONG g_jit_ref_spins = 0;  // give ups (writer stuck); expected 0
+
+static void PublishJitRef(const float* m)
+{
+   while (InterlockedCompareExchange(&g_jit_ref_lock, 1, 0) != 0)
+      YieldProcessor();
+   MemoryBarrier();
+   InterlockedIncrement(&g_jit_ref_seq);   // odd: copy in flight
+   MemoryBarrier();
+   memcpy(g_jit_ref, m, sizeof(g_jit_ref));
+   MemoryBarrier();
+   InterlockedIncrement(&g_jit_ref_seq);   // even: complete
+   MemoryBarrier();
+   InterlockedExchange(&g_jit_ref_lock, 0);
+}
+
+// False when a writer stayed inside its copy for 1000 retries (a suspended thread, say). The
+// caller gets the last bytes anyway: a stalled render thread is worse than one stale frame.
+static bool SnapshotJitRef(float* out)
+{
+   for (int spin = 0; spin < 1000; ++spin)
+   {
+      const LONG s1 = g_jit_ref_seq;
+      if ((s1 & 1) != 0)
+      {
+         YieldProcessor();
+         continue;
+      }
+      MemoryBarrier();
+      memcpy(out, g_jit_ref, 64);
+      MemoryBarrier();
+      if (g_jit_ref_seq == s1)
+         return true;
+      InterlockedIncrement(&g_jit_ref_tears);
+   }
+   memcpy(out, g_jit_ref, 64);
+   InterlockedIncrement(&g_jit_ref_spins);
+   return false;
+}
+
+// 65b: the seqlock removed the tears but a broken frame still got through, and a tear is a
+// nanosecond wide event while the artifact hit ~9% of frames. The second channel is the adoption
+// itself: StickyTableRefreshRef takes the candidate as soon as two entries of one map agree, and
+// two entries that both hold last frame's ref+shift agree perfectly. Whatever matrix that is then
+// becomes the reference and PatchRefBlock writes it into every block of the table.
+//
+// The reference is the engine's view projection, which moves smoothly: between two frames its
+// elements change by a fraction of a percent. So a candidate that jumps by more than kRefJumpPct
+// is either a real cut (a scene change) or a mis-adopted block, and the two are told apart by the
+// next frame: a real jump repeats, a bad adoption does not. A jump is therefore parked as
+// "pending" for one frame and only published when the next candidate matches it. The rest of the
+// time the previous reference stays live, which is exactly what the delivery content check needs.
+constexpr float kRefJumpPct = 0.02f;
+static float         g_jit_ref_pending[16] = {};
+static volatile LONG g_jit_ref_pending_valid = 0;
+static volatile LONG g_jit_ref_pending_frame = -1;
+static volatile LONG g_jit_ref_refused = 0;   // candidates parked as pending
+static volatile LONG g_jit_ref_jumps = 0;     // jumps that the next frame confirmed
+
+static float RefMaxDelta(const float* a, const float* b)
 {
    float worst = 0.0f;
    for (int i = 0; i < 16; ++i)
    {
-      const float ref = transposed ? g_taa_cb[kRefWindow + (i % 4) * 4 + (i / 4)]
-                                   : g_taa_cb[kRefWindow + i];
-      const float scale = (fabsf(ref) > 1.0f) ? fabsf(ref) : 1.0f;
-      const float d = fabsf(block[i] - ref) / scale;
+      const float scale = (fabsf(b[i]) > 1.0f) ? fabsf(b[i]) : 1.0f;
+      const float d = fabsf(a[i] - b[i]) / scale;
+      if (d > worst)
+         worst = d;
+   }
+   return worst;
+}
+
+// Publishes the candidate unless it is an unconfirmed jump. g_taa_cb window 60 is kept in sync
+// for the diagnostics and the ref37/38 sweeps that still print it.
+static bool AdoptJitRef(const float* cand, LONG frame)
+{
+   if (g_taa_cb_len >= kRefWindow + 16)
+   {
+      float prev[16];
+      SnapshotJitRef(prev);
+      if (RefMaxDelta(cand, prev) > kRefJumpPct)
+      {
+         float pending[16];
+         const bool have_pending = (g_jit_ref_pending_valid != 0);
+         if (have_pending)
+            memcpy(pending, g_jit_ref_pending, 64);
+         // Confirmation has to come from a later frame: several maps of one frame can all adopt
+         // the same wrong block, and those must not count as two independent witnesses.
+         const bool later_frame = (frame != (LONG)g_jit_ref_pending_frame);
+         if (!have_pending || !later_frame || RefMaxDelta(cand, pending) > kRefJumpPct)
+         {
+            memcpy(g_jit_ref_pending, cand, 64);
+            InterlockedExchange(&g_jit_ref_pending_frame, frame);
+            InterlockedExchange(&g_jit_ref_pending_valid, 1);
+            InterlockedIncrement(&g_jit_ref_refused);
+            return false;   // keep the live reference; the next frame decides
+         }
+         InterlockedIncrement(&g_jit_ref_jumps);
+      }
+      InterlockedExchange(&g_jit_ref_pending_valid, 0);
+   }
+   memcpy(&g_taa_cb[kRefWindow], cand, 64);
+   PublishJitRef(cand);
+   if (g_taa_cb_len < kRefWindow + 16)
+      InterlockedExchange(&g_taa_cb_len, kTaaCbMax);
+   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Sticky camera delivery (44-交接).
+//
+// Until now the jitter patch needed two things a player's machine does not have: the reference
+// matrix g_taa_cb, which is only filled while Binaries/camread.txt exists (a blocking GPU copy
+// per frame), and a per draw sweep of 14 vertex slots to find the blocks again every frame.
+// Both are only needed to *find* the blocks. Once found, (buffer handle, absolute byte offset)
+// is stable for the whole scene, so the shift can be applied straight in the unmap hook from
+// the bytes the engine has just uploaded - which is exactly the unjittered matrix. That also
+// makes the camera's own motion readable for free (matrix changed => camera moved), which the
+// jitter needs anyway: a static camera gains nothing from jitter and every residual shimmer in
+// 43 was measured with the camera standing still.
+//
+// states: 0 = empty slot, 1 = identified and live. Identification stages into the array while
+// g_sticky_n is still 0 (that is the "not identified yet" marker), then commits.
+struct StickyCam
+{
+   volatile LONG64 handle;     // ID3D11Buffer* address
+   volatile LONG64 offset;     // absolute byte offset inside the pool
+   volatile LONG   state;      // 0 empty / 1 identified
+   volatile LONG   last_frame; // last frame the entry was written
+   LONG  transposed;           // the block is stored transposed in this pool
+   float last_ref[16];         // last unjittered matrix seen for this block
+   float last_written[16];     // last value this code stored
+   float prev_ref[16];         // previous frame's unjittered matrix, for the motion gate
+   LONG  written_valid;
+};
+static StickyCam g_sticky[4];
+static volatile LONG  g_sticky_n = 0;             // live entries; 0 = identification needed
+static volatile LONG  g_sticky_staged = 0;        // entries recorded in the current window
+static volatile LONG  g_sticky_ident_frames = 0;  // window frames that produced a record
+static volatile LONG  g_sticky_identify = 0;      // 1 = identification window open
+static volatile LONG  g_sticky_deadline = 0;      // window closes at this frame
+static volatile LONG  g_sticky_attempt_frame = -100000;
+static volatile LONG  g_cam_moved_frame = -1000;  // last frame the camera matrix changed
+static volatile LONG  g_cam_readback_forced = 0;  // identification needs the reference matrix
+static volatile LONG  g_sticky_motion_mode = 0;   // jitmotion.txt: 0 auto, 1 force on, 2 force off
+static volatile LONG  g_sticky_ref_frame = -1;    // frame the reference matrix was refreshed in
+static volatile LONG  g_sticky_enable = 0;        // jitsticky.txt: 0 = off (per frame readback path)
+// 55: patch_off.txt. The reference state every A/B needs is "not one byte of the engine's constants
+// is touched". jitter_on=0 does not give that (it leaves g_matjit_mode sitting at 38, see 53), so
+// this is a separate hard switch checked first thing in every writer.
+static volatile LONG  g_patch_off = 0;
+static volatile LONG  g_sticky_samples = 0;       // fresh samples this period
+// Motion gate input: the frame's reference matrix (g_taa_cb window 60) versus the previous frame's.
+static float g_jit_prev_ref[16] = {};
+static volatile LONG g_jit_prev_valid = 0;
+static volatile LONG  g_sticky_moved_events = 0;  // of those, how many reported motion
+static volatile LONG  g_sticky_writes = 0;
+static volatile LONG  g_sticky_regions = 0;   // unmap calls that saw the sticky path
+// Why a steady state write was refused, per entry per map. Three counters so one run says which
+// of the three assumptions broke (the pool handle, the region, or the content).
+static volatile LONG  g_sticky_miss_handle = 0;   // handle differs from the recorded one
+static volatile LONG  g_sticky_miss_region = 0;   // recorded offset outside this map region
+static volatile LONG  g_sticky_miss_content = 0;  // unknown handle and the bytes do not match
+
+// ---------------------------------------------------------------------------
+// jitsticky=2: hit table delivery (47-命中表投递).
+//
+// jitsticky=1 delivered through four remembered blocks, which is ~1.5% of the ~260 copies of the
+// view projection a frame really holds, so it only ever served as a reference matrix source. What
+// is expensive in mode 38 is not the write, it is finding the blocks: every map sweeps all ~2048
+// binds and scores each 64 byte block in both orientations, and the pool is mapped thousands of
+// times per frame. The fix is to remember the addresses instead of re-matching the content: the
+// identification window runs the sweep for a few frames, records every (handle, offset) it hit,
+// and from then on the unmap hook writes those offsets straight - no bind sweep, no content match,
+// one binary search per map.
+//
+// Rebuild conditions (all constants below, no config file): no table entry covered for
+// kStickyDeadFrames (the pool handles were recycled), a miss rate above kStickyMissPct over one 240
+// frame window (the offsets moved inside a live pool), or kStickyRescanFrames passing (fallback).
+//
+// Threading: the unmap hooks run on the engine's recording threads, the identification runs on the
+// frame boundary. So the table is published, never mutated in place: the scan writes g_shit_scan,
+// the frame boundary sorts it once, copies it into one of kStickyTableBuffers round-robin buffers
+// and then swaps the pointer. A reader takes the pointer once per map, so it sees either the old
+// table or the new one, never a half written one, and takes no lock. Three buffers means the buffer
+// being written was published two rebuilds ago, so no reader can still be holding it.
+constexpr int   kStickyTableMax     = 4096;  // every hit of a scan, capped
+constexpr int   kStickyTableBuffers = 3;
+constexpr int   kStickyScanFrames   = 4;     // scan frames before the table is committed
+constexpr LONG  kStickyDeadFrames   = 120;   // no entry covered for this long => rescan
+constexpr LONG  kStickyRescanFrames = 3600;  // fallback rescan period (60: 1200 -> 3600; 2400 measured worse, reason=4 fired every ~50 s anyway)
+constexpr LONG  kStickyMissPct      = 20;    // rebuild above this miss rate per window (60: 15 -> 20; two sessions in the same scene drifted to 16-17%, so 15 was firing on noise. Rebuild does not fix content miss, it only costs 4 frames)
+
+struct StickyHit
+{
+   uint64_t handle;
+   uint64_t offset;
+   // 56: the render target the bind was drawing into when this entry was recorded. The delivery
+   // side cannot see it (it only has the map handle), so it has to travel with the entry or a
+   // black frame can never be told apart from a healthy one by which pass it wrote.
+   uint64_t rt0;
+   LONG     transposed;   // the orientation the sweep voted for at this address
+   LONG     frame;        // frame the sweep last wrote these bytes in (52: commit filter)
+};
+struct StickyTable
+{
+   volatile LONG n;
+   StickyHit e[kStickyTableMax];
+};
+static StickyTable g_shit_scan;                       // scan window only, appended by the sweep
+static StickyTable g_shit_buf[kStickyTableBuffers];   // published tables
+static int g_shit_buf_next = 0;                       // frame boundary only
+static PVOID volatile g_shit_pub = nullptr;           // the published table, null while scanning
+static volatile LONG g_shit_pub_frame = 0;
+// 57: a rescan no longer takes the table down. The scan writes g_shit_scan while the published
+// table keeps delivering, and only a successful commit swaps the pointer - so the sweep is not the
+// only writer for the whole window, which is what turned one failed identification into 116 s at
+// 16 fps in 56. g_shit_scanning is the state that replaces "pub == null means scanning".
+static volatile LONG g_shit_scanning = 0;              // 1 = scan window open over a live table
+static volatile LONG g_shit_scan_fail = 0;             // consecutive scan windows that learned nothing
+static volatile LONG g_shit_scan_cooldown = 0;         // no rescan before this frame (after 3 fails)
+static volatile LONG g_shit_last_cov_frame = 0;
+// Lifetime totals run for hours and a LONG wraps after ~2.1e9 covers (50: cov=-1.13e9 six minutes
+// in), which made the very log line the rebuild decision is read from unreadable. 64 bit.
+static volatile LONG64 g_shit_covered = 0;            // table entries a map covered (lifetime)
+static volatile LONG64 g_shit_miss = 0;               // of those, bytes were neither ref nor ref+shift
+static volatile LONG64 g_shit_already = 0;            // of those, already carrying this frame's shift
+static volatile LONG64 g_shit_writes = 0;             // blocks written from the table (lifetime)
+// The rebuild trigger must only look at what the table did since it was published, so the ratio
+// gets its own counters, reset by StickyTableCommit. Mixing in the lifetime totals (or the
+// reference refresh, which covers entries without ever delivering) is what pinned miss/cov at
+// 99.9% while w kept climbing: every later map of a frame re-covers the block this frame already
+// shifted, those bytes are ref+shift and match neither orientation of ref, and the content check
+// used to run before the already-shifted check - so a healthy table counted as a total miss.
+static LONG g_shit_win_cov = 0;                       // covered since the last commit
+static LONG g_shit_win_miss = 0;                      // misses since the last commit
+// 52: a 37~40% window miss has three very different causes and the counter alone cannot tell them
+// apart. Split it, all reset by StickyTableCommit:
+//   win_miss  content: the block is there but holds neither ref nor ref+shift (a torn entry);
+//   stale:            entries this table published that this frame no map covered (offset dead);
+//   handle_gone:      entries of a handle whose run no map touched at all (pool reallocated).
+// The last two are per frame snapshots taken at the boundary from the seen bitmap below (one bit
+// per published entry, so a block covered by twenty maps still counts once).
+static volatile LONG g_shit_stale = 0;                // entries not covered in the last frame
+static volatile LONG g_shit_handle_gone = 0;          // entries whose whole handle run was not covered
+static volatile LONG g_shit_ref_unconfirmed = 0;      // frames the reference could not be confirmed
+static volatile LONG g_shit_miss_tick = 0;            // frame boundary only: 240 frame window clock
+#define kShitSeenWords ((kStickyTableMax + 31) / 32)
+static volatile LONG g_shit_seen[kShitSeenWords];      // entries covered in the current frame
+// 56: tablediag ("what does a black frame write that a healthy one does not"). The delivery runs on
+// the recording threads and the frame boundary is one thread, so the per-frame evidence is a bitmap
+// (one bit per published entry, set by the delivery that actually wrote the block) plus two
+// counters. The boundary walks the table once and turns that into w / h / per pass writes, which is
+// exact and needs no per-write bookkeeping: a block covered by twenty maps still counts once, and a
+// pass that wrote only half its entries shows as a bucket that is short.
+static volatile LONG g_tablediag = 0;                  // tablediag.txt, 1 = one line every 30 frames
+static volatile LONG g_shit_frame_cov = 0;             // entries covered since the last boundary
+static volatile LONG g_shit_frame_miss = 0;            // of those, content misses
+static volatile LONG g_shit_wrote[kShitSeenWords];     // entries this frame's delivery wrote
+// The table's own pass mix, computed once at commit: the three rt values that carry most of its
+// entries, so the per-frame "wrts" buckets have names to print. Written by the boundary thread only.
+static uint64_t g_shit_rt[3] = {};
+static LONG     g_shit_rt_cnt[3] = {};
+// 56: the coverage gate. A frame whose delivery finds only a fraction of its entries still holding
+// the view projection (the pool rotated mid-frame, see the w=74 of e=775 line) writes that fraction
+// and leaves the rest alone - exactly the state in which two copies of the same matrix disagree and
+// one pass draws at a different offset than the other. At the 1 pixel jitter the product uses that
+// is invisible; at scale 64 it was 55's black lower half. The gate makes one map all-or-nothing:
+// below the fraction in tabledeliver_minpct.txt nothing of that map is written. 0 disables it.
+static volatile LONG g_tabledeliver_minpct = 0;
+static volatile LONG64 g_shit_gated = 0;               // maps the gate refused
+
+static StickyTable* StickyTableLive(void);
+static void StickyTableAdd(uint64_t handle, uint64_t offset, uint64_t rt0, int transposed, LONG frame);
+
+// DiagLogF is a stub in release, and this feature has to be verifiable there, so the sticky
+// messages go to ReShade.log as well.
+static void StickyLog(const char* fmt, ...)
+{
+   char buffer[256];
+   va_list args;
+   va_start(args, fmt);
+   vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, fmt, args);
+   va_end(args);
+#if DEVELOPMENT
+   DiagLogF("%s", buffer);
+#else
+   reshade::log::message(reshade::log::level::info, buffer);
+#endif
+}
+
+// 57: why does an identification window learn nothing? "scan=0" has three candidate causes and the
+// existing counters cannot tell them apart: the reference matrix was itself written (nothing can
+// match it any more), this generation of the pool holds no unshifted copy at all, or the pass filter
+// dropped every block that would have matched. The scorer therefore keeps the five best scores of
+// the open window, the reference it scored against, and how many blocks the pass filter threw away
+// after they had passed the gate. Nothing here changes what the writer does.
+static float g_ident_best[5] = {1e9f, 1e9f, 1e9f, 1e9f, 1e9f};
+static volatile LONG g_ident_probe_n = 0;           // entries of g_ident_best in use
+static volatile LONG g_ident_probe_blocks = 0;      // blocks scored in the window
+static volatile LONG g_ident_probe_p42drop = 0;     // passed the gate, dropped by P42Selected
+static float g_ident_ref_ok[16] = {};               // reference of the last table a commit accepted
+static volatile LONG g_ident_ref_ok_valid = 0;
+
+static void IdentProbeReset(void)
+{
+   for (int i = 0; i < 5; ++i)
+      g_ident_best[i] = 1e9f;
+   InterlockedExchange(&g_ident_probe_n, 0);
+   InterlockedExchange(&g_ident_probe_blocks, 0);
+   InterlockedExchange(&g_ident_probe_p42drop, 0);
+}
+
+static void IdentProbeScore(float good)
+{
+   InterlockedIncrement(&g_ident_probe_blocks);
+   if (good >= g_ident_best[4])
+      return;
+   const LONG n = g_ident_probe_n;
+   LONG pos = (n < 5) ? n : 4;
+   while (pos > 0 && g_ident_best[pos - 1] > good)
+   {
+      g_ident_best[pos] = g_ident_best[pos - 1];
+      --pos;
+   }
+   g_ident_best[pos] = good;
+   if (n < 5)
+      InterlockedIncrement(&g_ident_probe_n);
+}
+
+// At most five of these per session: one line carries the whole verdict, and the reference is 16
+// floats, so it cannot go through StickyLog's 256 byte buffer.
+static void StickyLogIdentFail(LONG scan, LONG fails)
+{
+   // 57: a window that never scored a block (len=0 during boot) says nothing about the three
+   // candidate causes, and five of those used to eat the whole budget before the first real scan.
+   static LONG s_logged = 0;
+   if (g_ident_probe_blocks <= 0)
+      return;
+   if (InterlockedIncrement(&s_logged) > 5)
+      return;
+   // refdev: the largest element-wise move of the reference against the one the last commit
+   // accepted, normalised like the scorer does. -1 = no commit has ever succeeded.
+   float dev = -1.0f;
+   if (g_ident_ref_ok_valid != 0)
+   {
+      dev = 0.0f;
+      for (int i = 0; i < 16; ++i)
+      {
+         const float a = g_taa_cb[kRefWindow + i];
+         const float b = g_ident_ref_ok[i];
+         const float scale = (fabsf(b) > 1.0f) ? fabsf(b) : 1.0f;
+         const float d = fabsf(a - b) / scale;
+         if (d > dev)
+            dev = d;
+      }
+   }
+   char line[640];
+   sprintf_s(line,
+      "[Luma] SR: identfail scan=%ld fails=%ld len=%ld cam=%ld binds=%d blk=%ld p42drop=%ld refdev=%.5f "
+      "best=%.5f,%.5f,%.5f,%.5f,%.5f ref=%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
+      (long)scan, (long)fails, (long)g_taa_cb_len, (long)g_taa_cam_valid, g_scene_bind_count,
+      (long)g_ident_probe_blocks, (long)g_ident_probe_p42drop, dev,
+      g_ident_best[0], g_ident_best[1], g_ident_best[2], g_ident_best[3], g_ident_best[4],
+      g_taa_cb[kRefWindow + 0], g_taa_cb[kRefWindow + 1], g_taa_cb[kRefWindow + 2], g_taa_cb[kRefWindow + 3],
+      g_taa_cb[kRefWindow + 4], g_taa_cb[kRefWindow + 5], g_taa_cb[kRefWindow + 6], g_taa_cb[kRefWindow + 7],
+      g_taa_cb[kRefWindow + 8], g_taa_cb[kRefWindow + 9], g_taa_cb[kRefWindow + 10], g_taa_cb[kRefWindow + 11],
+      g_taa_cb[kRefWindow + 12], g_taa_cb[kRefWindow + 13], g_taa_cb[kRefWindow + 14], g_taa_cb[kRefWindow + 15]);
+   reshade::log::message(reshade::log::level::info, line);
+}
+
+static float ScoreAgainstRefWindow(const float* block, const float* ref, bool transposed)
+{
+   float worst = 0.0f;
+   for (int i = 0; i < 16; ++i)
+   {
+      const float r = transposed ? ref[(i % 4) * 4 + (i / 4)] : ref[i];
+      const float scale = (fabsf(r) > 1.0f) ? fabsf(r) : 1.0f;
+      const float d = fabsf(block[i] - r) / scale;
       if (d > worst)
          worst = d;
    }
@@ -3270,6 +3979,9 @@ static int g_p42_want_idx = -1;
 // rasterises into several targets at once (colour + gbuffer, or depth prepass + colour) has to be
 // shifted in all of them or the shift shows up as a depth/colour mismatch, not as a translation.
 static bool g_p42_pair_big = false;
+// Mode 45: same as 44 but without the "heavy" threshold, i.e. every pass that binds the view
+// projection. Testing whether the residual shimmer is a pass the 2000-count cut dropped.
+static bool g_p42_all = false;
 static uint64_t g_p42_sel[8] = {};        // the single selected pass
 static int g_p42_sel_n = 0;
 static uint64_t g_p42_big[8] = {};        // every pass the report counts as "heavy"
@@ -3301,7 +4013,10 @@ static void ApplyRefSign(float* dx, float* dy)
    *dy *= g_ref_sign[1];
 }
 
-static void PatchRefBlock(float* m, bool transposed, float dx, float dy)
+// Writes the shifted copy of "ref" into "out", in the orientation the pool stores it
+// (transposed or not). ref may be given in either orientation, so the same formula serves the
+// TAA reference (always canonical) and a sticky block (raw pool bytes).
+static void BuildShiftedRef(const float* ref, float* out, bool transposed, float dx, float dy)
 {
    ApplyRefSign(&dx, &dy);
    if (g_ref_swap_axes)
@@ -3315,32 +4030,139 @@ static void PatchRefBlock(float* m, bool transposed, float dx, float dy)
    // then accumulate last frame's shift on top of this frame's. The block is a copy of the
    // reference (score 0.000000 in practice), so the absolute form is also the exact one.
    float c[16];
-   for (int i = 0; i < 16; ++i)
-      c[i] = g_taa_cb[kRefWindow + i];
-   float out[16];
-   memcpy(out, c, 64);
+   for (int r = 0; r < 4; ++r)
+      for (int col = 0; col < 4; ++col)
+         c[r * 4 + col] = transposed ? ref[col * 4 + r] : ref[r * 4 + col];
+   float shifted[16];
+   memcpy(shifted, c, 64);
    if (g_ref_column_shift)
    {
       // v*M: clip x is column 0, w is column 3.
       for (int r = 0; r < 4; ++r)
       {
-         out[r * 4 + 0] += dx * c[r * 4 + 3];
-         out[r * 4 + 1] += dy * c[r * 4 + 3];
+         shifted[r * 4 + 0] += dx * c[r * 4 + 3];
+         shifted[r * 4 + 1] += dy * c[r * 4 + 3];
       }
    }
    else
    {
       for (int col = 0; col < 4; ++col)
       {
-         out[0 * 4 + col] += dx * c[12 + col];
-         out[4 + col] += dy * c[12 + col];
+         shifted[0 * 4 + col] += dx * c[12 + col];
+         shifted[4 + col] += dy * c[12 + col];
       }
    }
    for (int r = 0; r < 4; ++r)
       for (int col = 0; col < 4; ++col)
-         m[r * 4 + col] = transposed ? out[col * 4 + r] : out[r * 4 + col];
+         out[r * 4 + col] = transposed ? shifted[col * 4 + r] : shifted[r * 4 + col];
 }
 
+static void PatchRefBlock(const float* ref, float* m, bool transposed, float dx, float dy)
+{
+   float out[16];
+   BuildShiftedRef(ref, out, transposed, dx, dy);
+   memcpy(m, out, 64);
+}
+
+
+// Identification: remember a block the ref38 writer just patched. Stores the unjittered and
+// the written bytes, so the very first steady-state pass recognises "this is still our value"
+// even if the engine has not rewritten the block yet.
+static void StickyRecord(uint64_t handle, uint64_t offset, const float* pristine,
+   const float* written, int transposed)
+{
+   if (g_sticky_n != 0)
+      return;
+   LONG staged = g_sticky_staged;
+   if (staged >= 4)
+      return;
+   for (LONG i = 0; i < staged; ++i)
+      if (g_sticky[i].handle == (LONG64)handle && g_sticky[i].offset == (LONG64)offset)
+         return;
+   StickyCam& s = g_sticky[staged];
+   memset(&s, 0, sizeof(s));
+   s.handle = (LONG64)handle;
+   s.offset = (LONG64)offset;
+   s.state = 0;
+   s.transposed = transposed;
+   s.last_frame = -1;
+   memcpy(s.last_ref, pristine, 64);
+   memcpy(s.last_written, written, 64);
+   s.written_valid = 1;
+   InterlockedExchange(&g_sticky_staged, staged + 1);
+}
+
+// The engine's constant pool is not necessarily the same buffer from frame to frame: the
+// identification keeps finding the camera at offset 0 under a different handle every time, which
+// reads like a rotating (or per frame) upload buffer. Rejecting those maps would make the sticky
+// set useless, so a map whose handle is unknown is accepted when the bytes at the recorded offset
+// still look like the recorded matrix - that keeps "same layout, different pool" working and
+// still refuses to write into an unrelated object.
+static bool StickyLooksLikeRef(const float* m, const float* ref)
+{
+   for (int i = 0; i < 16; ++i)
+   {
+      const float scale = (fabsf(ref[i]) > 1.0f) ? fabsf(ref[i]) : 1.0f;
+      if (fabsf(m[i] - ref[i]) > 0.02f * scale)
+         return false;
+   }
+   return true;
+}
+
+// Steady state: one block, one shift, straight off the bytes the engine just uploaded. Runs on
+// every map that covers the block, because the engine maps the pool thousands of times per frame
+// and a later upload overwrites an earlier patch.
+static void StickyRefreshReference(uint8_t* base, uint64_t region_offset, uint64_t region_size,
+   uint64_t handle, LONG frame)
+{
+   const LONG n = g_sticky_n;
+   if (n <= 0 || base == nullptr || region_size == 0)
+      return;
+   if (g_sticky_ref_frame == frame)
+      return;
+   InterlockedIncrement(&g_sticky_regions);
+   for (LONG i = 0; i < n && i < 4; ++i)
+   {
+      StickyCam& s = g_sticky[i];
+      if (s.state != 1)
+         continue;
+      const uint64_t off = (uint64_t)s.offset;
+      if (off < region_offset || off + 64ull > region_offset + region_size)
+      {
+         InterlockedIncrement(&g_sticky_miss_region);
+         continue;
+      }
+      const float* m = (const float*)(base + (off - region_offset));
+      if (s.handle != (LONG64)handle)
+      {
+         // Unknown pool (see StickyLooksLikeRef): only take it over when the content proves it is
+         // the same matrix, otherwise this is somebody else's data at the same offset.
+         InterlockedIncrement(&g_sticky_miss_handle);
+         if (!StickyLooksLikeRef(m, s.last_ref))
+         {
+            InterlockedIncrement(&g_sticky_miss_content);
+            continue;
+         }
+         InterlockedExchange64(&s.handle, (LONG64)handle);
+      }
+      // This is the frame's unjittered view projection: the engine has just uploaded it and the
+      // writer has not touched this block yet. Handing it to the ref38 writer is what replaces the
+      // GPU readback (camread.txt), which a player's install never has.
+      float canonical[16];
+      for (int r = 0; r < 4; ++r)
+         for (int c = 0; c < 4; ++c)
+            canonical[r * 4 + c] = s.transposed ? m[c * 4 + r] : m[r * 4 + c];
+      memcpy(&g_taa_cb[kRefWindow], canonical, 64);
+      PublishJitRef(canonical);   // 65: readers take the seqlock copy, never this array
+      if (g_taa_cb_len < kRefWindow + 16)
+         InterlockedExchange(&g_taa_cb_len, kTaaCbMax);
+      memcpy(s.last_ref, m, 64);
+      InterlockedExchange(&s.last_frame, frame);
+      InterlockedExchange(&g_sticky_ref_frame, frame);
+      InterlockedIncrement(&g_sticky_writes);
+      return;
+   }
+}
 
 // A block that already carries the shift must not be shifted again. The same 64 bytes are covered
 // by many bind entries (same memory, different (handle, first, slot) combinations), so remembering
@@ -3348,7 +4170,7 @@ static void PatchRefBlock(float* m, bool transposed, float dx, float dy)
 // and at 64 pixels the accumulated offset threw the whole scene off screen. This compares against
 // the reference matrix with the shift already applied, so the answer does not depend on which bind
 // is asking.
-static bool RefAlreadyShifted(const float* m, bool transposed, float dx, float dy)
+static bool RefAlreadyShifted(const float* ref, const float* m, bool transposed, float dx, float dy)
 {
    ApplyRefSign(&dx, &dy);
    if (g_ref_swap_axes)
@@ -3359,7 +4181,7 @@ static bool RefAlreadyShifted(const float* m, bool transposed, float dx, float d
    }
    float c[16];
    for (int i = 0; i < 16; ++i)
-      c[i] = transposed ? g_taa_cb[kRefWindow + (i % 4) * 4 + (i / 4)] : g_taa_cb[kRefWindow + i];
+      c[i] = transposed ? ref[(i % 4) * 4 + (i / 4)] : ref[i];
    float out[16];
    memcpy(out, c, 64);
    if (g_ref_column_shift)
@@ -3396,8 +4218,12 @@ static LONG g_ref37_written = 0;
 static int PatchSceneCbRef37Window(void* base, uint64_t region_offset, uint64_t region_size,
    uint64_t handle, float dx, float dy)
 {
+   if (g_patch_off != 0)   // 55: see g_patch_off
+      return 0;
    if (g_taa_cb_len < kRefWindow + 16)
       return 0;
+   float ref[16];
+   SnapshotJitRef(ref);   // 65: one consistent generation for the whole map
    uint8_t* bytes = (uint8_t*)base;
    int written = 0;
    for (int i = 0; i < g_scene_bind_count; ++i)
@@ -3416,8 +4242,8 @@ static int PatchSceneCbRef37Window(void* base, uint64_t region_offset, uint64_t 
       for (uint32_t k = 0; k < count; ++k)
       {
          float* m = (float*)(bytes + (off - region_offset) + (uint64_t)k * 16ull);
-         const float direct = ScoreAgainstRefWindow(m, false);
-         const float flipped = ScoreAgainstRefWindow(m, true);
+         const float direct = ScoreAgainstRefWindow(m, ref, false);
+         const float flipped = ScoreAgainstRefWindow(m, ref, true);
          InterlockedIncrement(&g_ref37_blocks);
          const bool transposed = (flipped < direct);
          if ((transposed ? flipped : direct) > 0.004f)
@@ -3425,7 +4251,7 @@ static int PatchSceneCbRef37Window(void* base, uint64_t region_offset, uint64_t 
          InterlockedIncrement(&g_ref37_hits);
          if (bind.state == 1 && memcmp(m, bind.value, 64) == 0)
             break;
-         PatchRefBlock(m, transposed, dx, dy);
+         PatchRefBlock(ref, m, transposed, dx, dy);
          memcpy(bind.value, m, 64);
          bind.state = 1;
          ++written;
@@ -3466,12 +4292,18 @@ static LONG g_ref38_written = 0;
 static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t region_size,
    uint64_t handle, float dx, float dy)
 {
+   // 55: A/B reference state. Checked before the offset so a run with patch_off.txt=1 proves the
+   // picture is clean without the jitter also being zero.
+   if (g_patch_off != 0)
+      return 0;
    // px == 0 means "leave the image alone". Writing then can only damage engine state.
    if (dx == 0.0f && dy == 0.0f)
       return 0;
    if (g_taa_cb_len < kRefWindow + 16)
       return 0;
 
+   float ref[16];
+   SnapshotJitRef(ref);   // 65: one consistent generation for the whole map
    uint8_t* bytes = (uint8_t*)base;
    int written = 0;
    for (int i = 0; i < g_scene_bind_count; ++i)
@@ -3490,11 +4322,9 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
       for (uint32_t k = 0; k < count; ++k)
       {
          float* m = (float*)(bytes + (off - region_offset) + (uint64_t)k * 16ull);
-         const float direct = ScoreAgainstRefWindow(m, false);
-         const float flipped = ScoreAgainstRefWindow(m, true);
+         const float direct = ScoreAgainstRefWindow(m, ref, false);
+         const float flipped = ScoreAgainstRefWindow(m, ref, true);
          InterlockedIncrement(&g_ref38_blocks);
-         if (g_ref_only_rt && !P42Selected(bind.rt0))
-            continue;
 
          // Both copies of this matrix live in the pool (one as stored, one transposed), so the
          // orientation is only trusted when the other one is 100x worse. A block that scores low
@@ -3502,8 +4332,42 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
          const bool is_flipped = (flipped < direct);
          const float good = is_flipped ? flipped : direct;
          const float bad = is_flipped ? direct : flipped;
-         if (good > 0.002f || bad < 0.02f || bad < good * 100.0f)
+         const bool gate_ok = !(good > 0.002f || bad < 0.02f || bad < good * 100.0f);
+         // 57: sampled before the pass filter so the failure line can tell "the filter dropped it"
+         // apart from "no block was anywhere near the reference".
+         if (g_sticky_identify != 0)
+            IdentProbeScore(good);
+         if (g_ref_only_rt && !P42Selected(bind.rt0))
+         {
+            if (gate_ok)
+               InterlockedIncrement(&g_ident_probe_p42drop);
             continue;
+         }
+         if (!gate_ok)
+         {
+            // 57: a scan now runs while the published table keeps delivering, so this frame's shift
+            // has already been written into many blocks and they no longer match the reference.
+            // Without this branch a scan over a live table would score every one of them as a miss
+            // and learn nothing, which is exactly the FAILED scan=0 of 56. Recognise ref+shift as
+            // the address the sweep is after and record it under the orientation it matches.
+            if (g_sticky_identify != 0 && g_sticky_enable == 2 && (dx != 0.0f || dy != 0.0f))
+            {
+               int orient = is_flipped ? 1 : 0;
+               bool already = RefAlreadyShifted(ref, m, is_flipped, dx, dy);
+               if (!already)
+               {
+                  already = RefAlreadyShifted(ref, m, !is_flipped, dx, dy);
+                  orient = orient ? 0 : 1;
+               }
+               if (already)
+               {
+                  StickyTableAdd(handle, off + (uint64_t)k * 16ull, bind.rt0, orient, g_pass_frame_id);
+                  InterlockedIncrement(&g_ref38_hits);
+                  break;
+               }
+            }
+            continue;
+         }
          InterlockedIncrement(is_flipped ? &g_ref38_flipped : &g_ref38_direct);
          InterlockedIncrement(&g_ref38_hits);
          if (g_ref_only_rt && g_p42_dumped_rt != bind.rt0)
@@ -3532,9 +4396,23 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
                g_taa_cb[12], g_taa_cb[13], g_taa_cb[14], g_taa_cb[15],
                g_taa_cb[16], g_taa_cb[17], g_taa_cb[18], g_taa_cb[19]);
          }
-         if (RefAlreadyShifted(m, is_flipped, dx, dy))
+         if (RefAlreadyShifted(ref, m, is_flipped, dx, dy))
             break;
-         PatchRefBlock(m, is_flipped, dx, dy);
+         float pristine[16];
+         memcpy(pristine, m, 64);
+         PatchRefBlock(ref, m, is_flipped, dx, dy);
+         // Identification window: remember where this pass keeps its view projection, so the
+         // steady state can skip the per draw sweep and the camera readback entirely.
+         if (g_sticky_identify != 0)
+         {
+            // jitsticky=2 records every hit into the table (the frame it was written in goes with
+            // it: StickyTableCommit keeps only the newest frame, see 52); jitsticky=1 keeps the
+            // four slots it uses as a reference matrix source.
+            if (g_sticky_enable == 2)
+               StickyTableAdd(handle, off + (uint64_t)k * 16ull, bind.rt0, (int)is_flipped, g_pass_frame_id);
+            else if (g_sticky_n == 0)
+               StickyRecord(handle, off + (uint64_t)k * 16ull, pristine, m, (int)is_flipped);
+         }
          memcpy(bind.value, m, 64);
          bind.state = 1;
          ++written;
@@ -3559,6 +4437,437 @@ static void LogRef38Probe(void)
    g_ref38_written = 0;
    g_ref38_direct = 0;
    g_ref38_flipped = 0;
+}
+
+// ---------------------------------------------------------------------------
+// jitsticky=2 hit table: scan, commit, publish, deliver.
+// ---------------------------------------------------------------------------
+static StickyTable* StickyTableLive(void)
+{
+   return (StickyTable*)InterlockedCompareExchangePointer((PVOID volatile*)&g_shit_pub, nullptr, nullptr);
+}
+
+// Called from the ref38 writer for every block it hits while the scan window is open. Appends
+// without dedupe (several alias binds and several scan frames record the same address); the commit
+// sorts and drops the repeats, which is a few ms once per rebuild and nothing per frame.
+static void StickyTableAdd(uint64_t handle, uint64_t offset, uint64_t rt0, int transposed, LONG frame)
+{
+   const LONG i = InterlockedIncrement(&g_shit_scan.n) - 1;
+   if (i < 0 || i >= kStickyTableMax)
+      return;
+   g_shit_scan.e[i].handle = handle;
+   g_shit_scan.e[i].offset = offset;
+   g_shit_scan.e[i].rt0 = rt0;
+   g_shit_scan.e[i].transposed = transposed;
+   g_shit_scan.e[i].frame = frame;
+}
+
+// First entry whose handle is >= the one asked for. The table is sorted by (handle, offset), so
+// every map's blocks are one contiguous run that starts here.
+static int StickyLowerBound(const StickyTable* t, LONG n, uint64_t handle)
+{
+   int lo = 0;
+   int hi = (int)n;
+   while (lo < hi)
+   {
+      const int mid = (lo + hi) / 2;
+      if (t->e[mid].handle < handle)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   return lo;
+}
+
+// The table stores the pool's orientation, the reference window is canonical. Comparing in both
+// orientations afterwards is what lets one entry serve whichever alias reports it.
+static bool StickyCanonLooksLikeRef(const float* ref, const float* m, bool transposed)
+{
+   for (int r = 0; r < 4; ++r)
+      for (int c = 0; c < 4; ++c)
+      {
+         const float have = transposed ? m[c * 4 + r] : m[r * 4 + c];
+         const float want = ref[r * 4 + c];
+         const float scale = (fabsf(want) > 1.0f) ? fabsf(want) : 1.0f;
+         if (fabsf(have - want) > 0.02f * scale)
+            return false;
+      }
+   return true;
+}
+
+// Sorts the scan, drops the duplicates, publishes into the next round-robin buffer.
+static LONG StickyTableCommit(LONG frame)
+{
+   LONG n = g_shit_scan.n;
+   if (n > kStickyTableMax)
+      n = kStickyTableMax;
+   if (n <= 0)
+   {
+      // 57: a scan that learned nothing must not take the published table down. Whatever the old
+      // table still covers is the only jitter source at that moment, and dropping it here is what
+      // handed the picture to the sweep for the rest of the session (56: 39% of the run).
+      return 0;
+   }
+   StickyHit* e = g_shit_scan.e;
+   // 52: only the LAST scan frame's writes describe where the pool is now. The engine uploads each
+   // frame into a different run of the upload ring, so four scan frames are four frames of
+   // addresses and on any live frame three quarters of them hold some other draw's constants.
+   // Publishing that union is what made n=1621 (four frames of ~405) and what the delivery loop
+   // then charged as must-miss content. Keep one frame: the addresses the full pool sweep really
+   // wrote, which is the same set mode 38 patched through.
+   LONG newest = -1;
+   for (LONG i = 0; i < n; ++i)
+      if (e[i].frame > newest)
+         newest = e[i].frame;
+   LONG keep = 0;
+   for (LONG i = 0; i < n; ++i)
+      if (e[i].frame == newest)
+         e[keep++] = e[i];
+   n = keep;
+   if (n <= 0)
+   {
+      // 57: same as above - keep the previous table published.
+      return 0;
+   }
+   // Shell sort: no allocator and no <algorithm> dependency, and 4096 entries cost a few ms once
+   // per rebuild, on a frame that is already running the expensive sweep.
+   for (LONG gap = n / 2; gap > 0; gap /= 2)
+      for (LONG i = gap; i < n; ++i)
+      {
+         const StickyHit tmp = e[i];
+         LONG j = i;
+         while (j >= gap && (e[j - gap].handle > tmp.handle ||
+            (e[j - gap].handle == tmp.handle && e[j - gap].offset > tmp.offset)))
+         {
+            e[j] = e[j - gap];
+            j -= gap;
+         }
+         e[j] = tmp;
+      }
+   LONG out = 0;
+   for (LONG i = 0; i < n; ++i)
+   {
+      if (out > 0 && e[out - 1].handle == e[i].handle && e[out - 1].offset == e[i].offset)
+         continue;
+      e[out++] = e[i];
+   }
+   // 56: this table's pass mix, as the three render targets that carry most of its entries. Picked
+   // here rather than at the diag line because it never changes while the table lives, and because
+   // the delivery side only needs to know which bucket an entry falls in.
+   {
+      uint64_t v[8] = {};
+      LONG vc[8] = {};
+      int nv = 0;
+      for (LONG i = 0; i < out; ++i)
+      {
+         int slot = -1;
+         for (int r = 0; r < nv; ++r)
+            if (v[r] == e[i].rt0)
+            {
+               slot = r;
+               break;
+            }
+         if (slot < 0 && nv < 8)
+         {
+            slot = nv;
+            v[nv] = e[i].rt0;
+            vc[nv] = 0;
+            ++nv;
+         }
+         if (slot >= 0)
+            ++vc[slot];
+      }
+      for (int r = 0; r < 3; ++r)
+      {
+         int best = -1;
+         for (int q = 0; q < nv; ++q)
+            if (vc[q] > 0 && (best < 0 || vc[q] > vc[best]))
+               best = q;
+         if (best < 0)
+         {
+            g_shit_rt[r] = 0;
+            g_shit_rt_cnt[r] = 0;
+            continue;
+         }
+         g_shit_rt[r] = v[best];
+         g_shit_rt_cnt[r] = vc[best];
+         vc[best] = 0;
+      }
+   }
+   StickyTable* dst = &g_shit_buf[g_shit_buf_next];
+   memcpy(dst->e, e, sizeof(StickyHit) * (size_t)out);
+   InterlockedExchange(&dst->n, out);
+   InterlockedExchangePointer((PVOID volatile*)&g_shit_pub, (PVOID)dst);
+   g_shit_buf_next = (g_shit_buf_next + 1) % kStickyTableBuffers;
+   InterlockedExchange(&g_shit_pub_frame, frame);
+   InterlockedExchange(&g_shit_last_cov_frame, frame);
+   // A new table starts a new window: the ratio the rebuild trigger reads must describe this table
+   // and nothing before it.
+   InterlockedExchange(&g_shit_win_cov, 0);
+   InterlockedExchange(&g_shit_win_miss, 0);
+   InterlockedExchange(&g_shit_stale, 0);
+   InterlockedExchange(&g_shit_miss_tick, 0);
+   for (int i = 0; i < kShitSeenWords; ++i)
+      InterlockedExchange(&g_shit_seen[i], 0);
+   return out;
+}
+
+// The frame's unjittered view projection, taken from the first table block this frame's maps still
+// hold unmodified - the same job StickyRefreshReference does for the four slot path, without
+// needing a live four slot entry. Runs before the delivery of the same map and regardless of dx,
+// because the camera motion gate reads this reference on frames where nothing is written.
+static void StickyTableRefreshRef(uint8_t* base, uint64_t region_offset, uint64_t region_size,
+   uint64_t handle, LONG frame)
+{
+   if (g_sticky_ref_frame == frame || base == nullptr || region_size == 0)
+      return;
+   StickyTable* t = StickyTableLive();
+   if (t == nullptr)
+      return;
+   const LONG n = t->n;
+   const uint64_t region_end = region_offset + region_size;
+   // 52: this used to adopt the bytes of the first non-zero entry as the frame's reference with no
+   // content check at all. While the table was the union of four scan frames, that entry was very
+   // often a stale ring slot holding some other draw's matrix, and every patch of the frame then
+   // computed its shift against that garbage - the streaks, the black character and the blue bars
+   // of 50 all arrive through here. The pool keeps one copy of the view projection per draw, so
+   // require two entries of this map to agree before the reference is taken over; a lone candidate
+   // is left alone and the previous frame's reference stays.
+   float cand[16];
+   bool have = false;
+   for (LONG i = StickyLowerBound(t, n, handle); i < n; ++i)
+   {
+      const StickyHit& h = t->e[i];
+      if (h.handle != handle)
+         break;
+      if (h.offset < region_offset)
+         continue;
+      if (h.offset + 64ull > region_end)
+         break;
+      // Liveness only: taking the reference is not a delivery, so it must not enter the ratio.
+      InterlockedExchange(&g_shit_last_cov_frame, frame);
+      if (i < kStickyTableMax)
+         InterlockedOr(&g_shit_seen[i >> 5], (LONG)(1u << (i & 31)));
+      const float* m = (const float*)(base + (h.offset - region_offset));
+      bool uploaded = false;
+      for (int k = 0; k < 16; ++k)
+         if (m[k] != 0.0f)
+         {
+            uploaded = true;
+            break;
+         }
+      if (!uploaded)
+         continue;   // nothing uploaded in this slot yet; a later map of this frame will have it
+      float can[16];
+      for (int r = 0; r < 4; ++r)
+         for (int c = 0; c < 4; ++c)
+            can[r * 4 + c] = h.transposed ? m[c * 4 + r] : m[r * 4 + c];
+      if (!have)
+      {
+         memcpy(cand, can, sizeof(cand));
+         have = true;
+         continue;
+      }
+      bool agree = true;
+      for (int k = 0; k < 16; ++k)
+      {
+         const float scale = (fabsf(cand[k]) > 1.0f) ? fabsf(cand[k]) : 1.0f;
+         if (fabsf(can[k] - cand[k]) > 0.002f * scale)
+         {
+            agree = false;
+            break;
+         }
+      }
+      if (!agree)
+         continue;
+      // 65b: publish through the jump check. A refusal leaves the frame unlatch so another map of
+      // this frame (or the next frame) can still supply a candidate.
+      if (!AdoptJitRef(cand, frame))
+         continue;
+      InterlockedExchange(&g_sticky_ref_frame, frame);
+      return;
+   }
+   if (have)
+      InterlockedIncrement(&g_shit_ref_unconfirmed);
+}
+
+// ref+shift in both orientations, built once per frame. The delivery loop asks ~1e5 times a frame
+// and "already carries this frame's shift" is the common case, not the exception, so rebuilding the
+// shifted reference per entry would cost more than the sweep it replaced. Identical arithmetic to
+// RefAlreadyShifted, which is what keeps the two agreeing on the same bytes.
+static bool StickyShiftCached(const float* m, LONG frame, float dx, float dy)
+{
+   // 65: per thread. The four recording threads all call this for the same frame, and a shared
+   // cache would let one rebuild the pair while another compares against it.
+   static thread_local float s_ash[2][16];
+   static thread_local LONG  s_ash_frame = -1;
+   static thread_local float s_ash_dx = 0.0f;
+   static thread_local float s_ash_dy = 0.0f;
+   if (s_ash_frame != frame || s_ash_dx != dx || s_ash_dy != dy)
+   {
+      float ref[16];
+      SnapshotJitRef(ref);   // 65: both orientations from one generation
+      BuildShiftedRef(ref, s_ash[0], false, dx, dy);
+      BuildShiftedRef(ref, s_ash[1], true, dx, dy);
+      s_ash_dx = dx;
+      s_ash_dy = dy;
+      s_ash_frame = frame;   // last, so a half built pair is rebuilt instead of trusted
+   }
+   for (int t = 0; t < 2; ++t)
+   {
+      bool same = true;
+      for (int i = 0; i < 16; ++i)
+      {
+         const float want = s_ash[t][i];
+         const float scale = (fabsf(want) > 1.0f) ? fabsf(want) : 1.0f;
+         if (fabsf(m[i] - want) > 1e-5f * scale)
+         {
+            same = false;
+            break;
+         }
+      }
+      if (same)
+         return true;
+   }
+   return false;
+}
+
+// Steady state: one binary search finds this pool's blocks inside the map, and each of them gets
+// the shift the sweep would have given it. No bind is inspected and nothing is scored against the
+// whole pool. The two checks are the safety net for a table that is one rebuild behind: bytes that
+// are not this frame's view projection (a recycled pool, a torn table entry) are never written.
+static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t region_size,
+   uint64_t handle, LONG frame, float dx, float dy)
+{
+   if (g_patch_off != 0)   // 55: see g_patch_off
+      return 0;
+   if ((dx == 0.0f && dy == 0.0f) || g_taa_cb_len < kRefWindow + 16 ||
+      base == nullptr || region_size == 0)
+      return 0;
+   StickyTable* t = StickyTableLive();
+   if (t == nullptr)
+      return 0;
+   float ref[16];
+   SnapshotJitRef(ref);   // 65: what gets written is built from this copy, never from the array
+   const LONG n = t->n;
+   const uint64_t region_end = region_offset + region_size;
+   // 56: coverage gate, pass 1 - decide for the whole map before a byte is written. A map that can
+   // only reach part of its entries (the pool rotated, the upload ring moved) used to write that
+   // part and leave the rest, which is how one copy of the view projection ends up shifted and its
+   // neighbour not. Delivery is therefore all-or-nothing per map: if the entries this map can
+   // actually write are less than tabledeliver_minpct percent of the entries it can decide on,
+   // nothing of this map is written. Entries already carrying this frame's shift are settled and
+   // do not enter the ratio. Cost is one extra read of the same blocks, and only when it is on.
+   if (g_tabledeliver_minpct > 0)
+   {
+      LONG cand = 0;
+      LONG miss = 0;
+      for (LONG i = StickyLowerBound(t, n, handle); i < n; ++i)
+      {
+         const StickyHit& h = t->e[i];
+         if (h.handle != handle)
+            break;
+         if (h.offset < region_offset)
+            continue;
+         if (h.offset + 64ull > region_end)
+            break;
+         const float* p = (const float*)(base + (h.offset - region_offset));
+         if (StickyShiftCached(p, frame, dx, dy))
+            continue;
+         const bool tr = (h.transposed != 0);
+         if (StickyCanonLooksLikeRef(ref, p, tr) || StickyCanonLooksLikeRef(ref, p, !tr))
+            ++cand;
+         else
+            ++miss;
+      }
+      if (cand > 0 && (long long)cand * 100 < (long long)(cand + miss) * g_tabledeliver_minpct)
+      {
+         InterlockedIncrement64(&g_shit_gated);
+         return 0;
+      }
+   }
+   int written = 0;
+   for (LONG i = StickyLowerBound(t, n, handle); i < n; ++i)
+   {
+      const StickyHit& h = t->e[i];
+      if (h.handle != handle)
+         break;
+      if (h.offset < region_offset)
+         continue;
+      if (h.offset + 64ull > region_end)
+         break;
+      InterlockedIncrement64(&g_shit_covered);
+      InterlockedIncrement(&g_shit_win_cov);
+      InterlockedIncrement(&g_shit_frame_cov);
+      InterlockedExchange(&g_shit_last_cov_frame, frame);
+      if (i < kStickyTableMax)
+         InterlockedOr(&g_shit_seen[i >> 5], (LONG)(1u << (i & 31)));
+      float* m = (float*)(base + (h.offset - region_offset));
+      bool transposed = (h.transposed != 0);
+      // The same 64 bytes are covered by several entries (the pool holds one copy per draw) and by
+      // every later map of the frame, and the first of those maps already wrote ref+shift into them.
+      // Those bytes therefore match neither orientation of ref, so this test has to come first:
+      // running it after the content check turned every healthy re-cover into a miss and made the
+      // table rebuild on every window while it was in fact delivering.
+      if (StickyShiftCached(m, frame, dx, dy))
+      {
+         InterlockedIncrement64(&g_shit_already);
+         continue;
+      }
+      if (!StickyCanonLooksLikeRef(ref, m, transposed))
+      {
+         // The orientation the sweep voted for is not necessarily the one this alias reports.
+         if (StickyCanonLooksLikeRef(ref, m, !transposed))
+            transposed = !transposed;
+         else
+         {
+            InterlockedIncrement(&g_sticky_miss_content);
+         InterlockedIncrement64(&g_shit_miss);
+         InterlockedIncrement(&g_shit_win_miss);
+         InterlockedIncrement(&g_shit_frame_miss);
+            // 55: the window is 40-46% content misses with stale=0 gone=0, so the bytes are the
+            // only evidence left. Three dumps a run (one frame in 245, counted, not per miss):
+            // the value found in the block, the reference it failed against, and ref+shift as
+            // BuildShiftedRef would write it. Read side by side, that says whether the table
+            // points at another copy of the ref, at the ref already carrying an older shift, or
+            // at some third matrix entirely. DiagLogF is a stub in Publishing-Release, so this
+            // goes to ReShade.log like the heartbeats.
+            static LONG s_miss_dump = 0;
+            if (frame % 245 == 0 && InterlockedIncrement(&s_miss_dump) <= 3)
+            {
+               char dump[3][300];
+               sprintf_s(dump[0], "[Luma] SR: missdump act f=%ld h=%llX off=%llu tr=%d %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
+                  (long)frame, (unsigned long long)handle, (unsigned long long)h.offset,
+                  (int)h.transposed, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+               sprintf_s(dump[1], "[Luma] SR: missdump act2 %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
+                  m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+               sprintf_s(dump[2], "[Luma] SR: missdump ref %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
+                  ref[0], ref[1], ref[2],
+                  ref[3], ref[4], ref[5],
+                  ref[6], ref[7]);
+               reshade::log::message(reshade::log::level::info, dump[0]);
+               reshade::log::message(reshade::log::level::info, dump[1]);
+               reshade::log::message(reshade::log::level::info, dump[2]);
+               float sh[16];
+               BuildShiftedRef(ref, sh, transposed, dx, dy);
+               char dumps[300];
+               sprintf_s(dumps, "[Luma] SR: missdump refsh %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
+                  sh[0], sh[1], sh[2], sh[3], sh[4], sh[5], sh[6], sh[7]);
+               reshade::log::message(reshade::log::level::info, dumps);
+            }
+            continue;
+         }
+      }
+      // 56: the entries this frame really wrote, for tablediag. Set before the store so a block
+      // written by a later map of the same frame is still one bit.
+      if (i < kStickyTableMax)
+         InterlockedOr(&g_shit_wrote[i >> 5], (LONG)(1u << (i & 31)));
+      PatchRefBlock(ref, m, transposed, dx, dy);
+      ++written;
+      InterlockedIncrement64(&g_shit_writes);
+      InterlockedIncrement(&g_ref38_written);   // keeps the "jit writes=" log line meaningful
+   }
+   return written;
 }
 
 // Mode 40: mode 38 proved the pool holds blocks equal to the TAA cb's view projection (window
@@ -3687,7 +4996,7 @@ static void LogP40Probe(void)
       g_p42_sel[g_p42_sel_n++] = g_p42_rt;
    g_p42_big_n = 0;
    for (int r = 0; r < g_p40_hit_rt_n && g_p42_big_n < 8; ++r)
-      if (g_p40_hit_rt_cnt[r] >= 2000)
+      if (g_p40_hit_rt_cnt[r] >= (g_p42_all ? 1 : 2000))
          g_p42_big[g_p42_big_n++] = g_p40_hit_rt[r];
    g_p40_binds = 0;
    g_p40_view = 0;
@@ -4297,6 +5606,34 @@ static void ProbeUnmapBufferRegion(reshade::api::device* device, reshade::api::r
             // All blocks of this pool are written in the first map cycle of the frame: the
             // camera is constant for the whole frame, and spreading the writes over ~9k
             // separate map cycles is what made each 64 byte store cost tens of microseconds.
+            // Sticky delivery: the blocks are known, so the shift goes straight onto the bytes
+            // the engine has just uploaded and neither the per draw slot sweep nor the camera
+            // readback is needed any more. Runs on every map that covers a block, because a later
+            // upload in the same frame overwrites an earlier patch.
+            // Sticky is a reference source, not the delivery: the pool holds one copy of the
+            // view projection per draw (~260 per frame measured in dev), so writing only the few
+            // identified blocks moves nothing visible. The ref38 writer below already patches
+            // every copy; all it lacks on a player's machine is the reference matrix, and that is
+            // exactly what the identified block provides - read once per frame, before the writer
+            // has touched it.
+            if (g_sticky_enable == 1 && g_sticky_n > 0 && g_sticky_identify == 0)
+               StickyRefreshReference((uint8_t*)bytes, region_offset, region_size, resource.handle, frame);
+            // jitsticky=2: the table replaces the sweep. The reference is refreshed first (these are
+            // the bytes the engine has just uploaded and the table has not written them yet), then
+            // the table's blocks are shifted. Runs on every map of the frame, because a later
+            // upload in the same frame overwrites an earlier patch.
+            // 57: delivery stays off while the sweep is scanning, one writer at a time. Letting both
+            // run was tried and reverted: with the table delivering and the sweep sweeping in the
+            // same frames the two disagree on which blocks are the view projection, and 40% of the
+            // 0.667-rate screenshots came back with the ground collapsed to black (t2.bmp).
+            if (g_sticky_enable == 2 && g_sticky_identify == 0 && g_matjit_mode == 38)
+            {
+               StickyTableRefreshRef((uint8_t*)bytes, region_offset, region_size, resource.handle, frame);
+               float table_dx = 0.0f, table_dy = 0.0f;
+               if (ComputeMatJitDelta(&table_dx, &table_dy))
+                  StickyDeliverTable((uint8_t*)bytes, region_offset, region_size,
+                     resource.handle, frame, table_dx, table_dy);
+            }
             if (g_patch_every_map || (fresh && prog.written < prog.total))
             {
                float dx = 0.0f, dy = 0.0f;
@@ -4337,8 +5674,14 @@ static void ProbeUnmapBufferRegion(reshade::api::device* device, reshade::api::r
                      // mode 40 by hand and switching over.
                      if (g_ref_only_rt && g_p42_big_n == 0)
                         ProbeSceneCbRef40Window(bytes, region_offset, region_size, resource.handle);
-                     prog.written += PatchSceneCbRef38Window(bytes, region_offset, region_size,
-                        resource.handle, dx, dy);
+                     // jitsticky=2: once the hit table is published the sweep is the thing that
+                     // costs the frame rate, so it only runs while the table is being built. A 57
+                     // rescan keeps the pointer published but suppresses delivery (see the condition
+                     // above), so the sweep has to run on g_shit_scanning too - otherwise a rescan
+                     // over a live table neither writes nor learns (28 FAILED scan=0 in one run).
+                     if (g_sticky_enable != 2 || StickyTableLive() == nullptr || g_shit_scanning != 0)
+                        prog.written += PatchSceneCbRef38Window(bytes, region_offset, region_size,
+                           resource.handle, dx, dy);
                   }
                   else if (g_matjit_mode == 40)
                      ProbeSceneCbRef40Window(bytes, region_offset, region_size, resource.handle);
@@ -4772,6 +6115,17 @@ static bool g_cam_readback = false;
 static bool g_taa_dump = false;
 
 static bool g_enable_sr = true;
+
+// HDR/upscale diagnostics: every early-out of RunFinalUpscale is counted so a single
+// ReShade.log line per ~4 s says whether the upscaler is alive and, if not, why.
+static volatile LONG g_up_calls = 0;
+static volatile LONG g_up_drawn = 0;
+static volatile LONG g_up_no_capture = 0;
+static volatile LONG g_up_cooldown = 0;
+static volatile LONG g_up_no_rtv = 0;
+static volatile LONG g_up_size = 0;
+static volatile LONG g_up_settings = 0;
+static volatile LONG g_up_draw_fail = 0;
 // Debug: jitter_on.txt mode 0 = off, 1 = real sub-pixel offset, 2 = go through the same
 // viewport writes but with a zero offset (isolates "the offset value" from "touching the viewport").
 static bool g_jitter_force_zero = false;
@@ -4788,6 +6142,23 @@ static float g_jitter_scale = 1.0f;
 // with jitter even though it does not slide, the two disagree by a constant factor and this is the
 // knob that finds it (0.5, 1, 2, ... / negative flips the sign).
 static float g_dlss_jitter_factor = 1.0f;
+// Fifth field of jitsign.txt: freeze the jitter on one Halton index (0 = free-run). A constant
+// offset is the only way to measure "does DLSS compensate the jitter" without the per frame
+// noise: the upscaled image of a static scene must not move at all when the jitter is constant.
+static int g_jitter_hold = 0;
+// True when mode 44 was implied by jitter_on.txt rather than picked in matjit.txt, so turning
+// the jitter off again restores "no camera patch" instead of leaving the picture shifted.
+static bool g_matjit_mode_auto = false;
+// Sixth field of jitsign.txt: a separate factor for the vertical axis (default: same as the
+// horizontal one). The two axes disagreeing by sign is the classic "one axis is compensated,
+// the other is doubled" failure, and a single scalar cannot express it.
+static float g_dlss_jitter_factor_y = -1.0f;
+// Alive-experiments knob (2026-11-28, 43): factor applied to the jitter the *motion vector*
+// shader subtracts (LumaGameData.JitterPx). The shader's depth reprojection is supposed to
+// cancel the jitter by itself, so this factor being 1 is not obviously right; 0 removes the
+// correction, negative flips it. Read from Binaries/mvjit.txt so it can be swept without a
+// restart (the shader cannot read files, but the cbuffer it reads can carry the factor).
+static float g_mv_jitter_factor = 1.0f;
 
 constexpr float HaltonSeq(uint32_t index, uint32_t base)
 {
@@ -4856,6 +6227,17 @@ struct TemplateGameDeviceData final : public GameDeviceData
       UINT scene_h = 0;
       bool captured = false;
       bool logged = false;
+
+      // DIAG (HDR): the target the replacement composite PS writes into (the upgraded
+      // back buffer), kept so OnPresent can mirror it back and log what really landed there.
+      com_ptr<ID3D11Texture2D> composite_target;
+      com_ptr<ID3D11Texture2D> composite_readback;
+
+      // Display parameters for the replacement composite shader. The Luma settings cbuffer
+      // (b13) reads as zero at that draw, so the numbers travel in a 2x1 texture bound at
+      // t1 instead (the engine's own composite shader only ever used t0).
+      com_ptr<ID3D11Texture2D> composite_params;
+      com_ptr<ID3D11ShaderResourceView> composite_params_srv;
    };
    UpscaleState upscale;
 
@@ -4902,9 +6284,20 @@ public:
       assert(shader_defines_data.size() < MAX_SHADER_DEFINES); // Make sure there's room for at least one extra custom define to add for development (this isn't really relevant outside of development)
 
       // Define these according to the game's original technical details and the mod's implementation (see their declarations for more).
-      GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0'); // What space are the colors in? Was the swapchain linear (sRGB texture format)? Did we change post processing to store in linear space?
+      // HDR: the engine's final composite is an identity at its default settings, so what Luma
+      // receives is the raw linear scene colour (mid grey 0.18), not a gamma encoded image.
+      // Declaring post processing as linear lets the display composition apply the paper white
+      // scale instead of trying to "linearise" it a second time.
+      GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('1'); // What space are the colors in? Was the swapchain linear (sRGB texture format)? Did we change post processing to store in linear space?
       GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0'); // Whether we do gamma correction and paper white scaling during post processing or we delay them until the final display composition pass
-      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0'); // What SDR transfer curve was the game using? Most modern games used sRGB in SDR
+      // Must match GAMMA_CORRECTION_TYPE, otherwise the composition applies an sRGB<->2.2
+      // "correction" to an image that was never gamma encoded.
+      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('1'); // What SDR transfer curve was the game using?
+      // Keep Luma's display composition OFF: enabling it (gamut mapping was the only flag that
+      // could trigger it here) crashes this game inside std::_Uninitialized_move<PendingCbCopy>
+      // during a save load (addon+0x66E27, 2026-11-06). The paper white scale and the SDR/HDR
+      // output encoding are done by our own composite shader instead.
+      GetShaderDefineData(GAMUT_MAPPING_TYPE_HASH).SetDefaultValue('0');
       GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1'); // What SDR transfer curve to we want to emulate? This is relevant even if we work in linear space, as there can be a gamma mismatch on it
       GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('0'); // How does the UI draw in?
 
@@ -4964,6 +6357,8 @@ public:
       // swapchain size. Installed here because this is the only safe registration
       // point for this game (see the notes above OnLoad's callers). Needed in release too.
       InstallViewSizeHook();
+      // Dev automation only: turns itself off when "sr_input.txt" is absent.
+      sr_input::Install();
       // The camera patch ships in release too: Map/Unmap are the only way to reach the bytes
       // the scene VS actually reads (A2/A4), so both builds need these two.
       reshade::register_event<reshade::addon_event::map_buffer_region>(&ProbeMapBufferRegion);
@@ -5021,6 +6416,12 @@ public:
       data.GameData.PrevCamFront = { cam.front[0], cam.front[1], cam.front[2], cam.front[3] };
       data.GameData.PrevCamPos = { cam.pos[0], cam.pos[1], cam.pos[2], cam.pos[3] };
       data.GameData.OutputSize = { device_data.output_resolution.x, device_data.output_resolution.y };
+      // DLSS convention (+x right, +y up), render pixels. The motion vectors reconstruct the
+      // world from the depth of the jittered render, so they carry the jitter as if it were
+      // camera motion; the shader subtracts this again to avoid compensating it twice.
+      data.GameData.JitterPx = { game_device_data.jitter_px[0] * g_mv_jitter_factor,
+                                 game_device_data.jitter_px[1] * g_mv_jitter_factor };
+      data.GameData.MvSize = { device_data.render_resolution.x, device_data.render_resolution.y };
       data.GameData.PrevCamValid = cam.valid ? 1.f : 0.f;
       // Pad0 doubles as "the GPU side camera history holds a usable previous frame", which
       // is the readback free path the shader prefers.
@@ -5061,6 +6462,29 @@ public:
       desc.BindFlags = bind_flags;
       texture.reset();
       return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &texture));
+   }
+
+   // 1x1 RGBA32F holding the display parameters the replacement composite shader needs.
+   // Returns false when it cannot be created; the shader then falls back to its defaults.
+   static bool EnsureCompositeParams(ID3D11Device* device, TemplateGameDeviceData::UpscaleState& state)
+   {
+      // 2x1 now: pixel 0 carries display mode / paper white / peak white, pixel 1 the picture
+      // parameters (contrast, gamma). EnsureTexture validates the size, so an older 1x1 texture
+      // is replaced rather than silently reused, and the view follows it.
+      ID3D11Texture2D* const previous = state.composite_params.get();
+      if (!EnsureTexture(device, state.composite_params, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 1, D3D11_BIND_SHADER_RESOURCE))
+         return false;
+      if (state.composite_params.get() == previous && state.composite_params_srv.get() != nullptr)
+         return true;
+
+      D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+      srv_desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+      srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      srv_desc.Texture2D.MipLevels = 1;
+      state.composite_params_srv.reset();
+      if (FAILED(device->CreateShaderResourceView(state.composite_params.get(), &srv_desc, &state.composite_params_srv)))
+         return false;
+      return true;
    }
 
    // Runs the engine's TAA pass (our replacement shader writes colour + MVs + depth) and
@@ -5252,15 +6676,27 @@ public:
                         std::function<void()>* original_draw_dispatch_func)
    {
       auto& state = game_device_data.upscale;
-      if (!g_enable_sr || device_data.sr_type == SR::Type::None || !state.captured || original_draw_dispatch_func == nullptr)
+      InterlockedIncrement(&g_up_calls);
+      if (!g_enable_sr || device_data.sr_type == SR::Type::None || original_draw_dispatch_func == nullptr)
          return false;
+      if (!state.captured)
+      {
+         InterlockedIncrement(&g_up_no_capture);
+         return false;
+      }
       if (s_sr_cooldown_frames > 0)
+      {
+         InterlockedIncrement(&g_up_cooldown);
          return false; // graph was just rebuilt in place; let the engine settle first
+      }
 
       com_ptr<ID3D11RenderTargetView> rtv;
       native_device_context->OMGetRenderTargets(1, &rtv, nullptr);
       if (rtv.get() == nullptr)
+      {
+         InterlockedIncrement(&g_up_no_rtv);
          return false;
+      }
 
       com_ptr<ID3D11Resource> out_resource;
       rtv->GetResource(&out_resource);
@@ -5270,8 +6706,12 @@ public:
 
       D3D11_TEXTURE2D_DESC out_desc = {};
       out_texture->GetDesc(&out_desc);
+      state.composite_target = out_texture.get(); // DIAG (HDR): sample it back in OnPresent
       if (out_desc.Width <= state.scene_w || out_desc.Height <= state.scene_h)
+      {
+         InterlockedIncrement(&g_up_size);
          return false;
+      }
 
       ID3D11ShaderResourceView* raw_source_srv = nullptr;
       native_device_context->PSGetShaderResources(0, 1, &raw_source_srv);
@@ -5315,7 +6755,11 @@ public:
       settings_data.render_width = state.scene_w;
       settings_data.render_height = state.scene_h;
       settings_data.dynamic_resolution = false;
-      settings_data.hdr = false;           // the composite input is already tonemapped
+      // The composite input is linear scene colour (1.0 == SDR white, highlights up to ~3.2),
+      // i.e. real HDR data, not tonemapped SDR. DLSS switches to its HDR feature flags and
+      // FSR 3 to FFX_FSR3_ENABLE_HIGH_DYNAMIC_RANGE. Paper white scaling happens afterwards,
+      // in the replacement composite shader.
+      settings_data.hdr = true;
       settings_data.inverted_depth = true; // the replacement shader writes 1 = near
       settings_data.mvs_jittered = false;
       settings_data.mvs_x_scale = 1.f;
@@ -5324,7 +6768,10 @@ public:
       settings_data.render_preset = dlss_render_preset;
 
       if (!sr_it->second->UpdateSettings(instance_data, native_device_context, settings_data))
+      {
+         InterlockedIncrement(&g_up_settings);
          return false;
+      }
 
       ID3D11RenderTargetView* no_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
       native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, no_rtvs, nullptr);
@@ -5338,10 +6785,32 @@ public:
       draw_data.render_height = state.scene_h;
       draw_data.near_plane = 0.2f;
       draw_data.far_plane = 100000.f;
+#if DEVELOPMENT
+      // FSR3's debug validation (dev builds only) rejects a zero vertical FOV, and Luma treats
+      // 0 as "not supplied". This game never fills it, so give the check a plausible ~57 deg.
+      // Release builds keep passing 0, i.e. behaviour is unchanged.
+      if (draw_data.vert_fov <= 0.f)
+         draw_data.vert_fov = 1.0f;
+#endif
       // FSR RCAS strength, from the Luma panel "FSR Sharpness" slider (DLSS ignores it).
       draw_data.user_sharpness = fsr_sharpness;
-      draw_data.jitter_x = game_device_data.jitter_px[0] * g_dlss_jitter_factor;
-      draw_data.jitter_y = game_device_data.jitter_px[1] * g_dlss_jitter_factor;
+      // Unit calibration (measured 2026-11-28 with a static scene): the geometry moves by
+      // jitter_px *render* pixels (16 px request -> 21 output px at 1.30x), but DLSS here
+      // compensates in *output* pixels - the flicker minimum sits exactly at render/output
+      // (0.768 at this render scale; 1.0 was ~60% worse, 0.5 and 0.9 clearly worse too).
+      const float jitter_to_dlss = (out_w > 0) ? (float)state.scene_w / (float)out_w : 1.0f;
+      draw_data.jitter_x = game_device_data.jitter_px[0] * g_dlss_jitter_factor * jitter_to_dlss;
+      draw_data.jitter_y = game_device_data.jitter_px[1] * g_dlss_jitter_factor_y * jitter_to_dlss;
+#if DEVELOPMENT
+      {
+         static int s_jit_log_tick = 0;
+         if ((++s_jit_log_tick % 120) == 0)
+            DiagLogF("SRJIT dlss=%.3f %.3f geom=%.3f %.3f factor=%.3f hold=%d",
+               draw_data.jitter_x, draw_data.jitter_y,
+               game_device_data.jitter_px[0], game_device_data.jitter_px[1],
+               g_dlss_jitter_factor, g_jitter_hold);
+      }
+#endif
       // One frame of history reset right after an in-place graph rebuild, otherwise the
       // first upscaled frame blends across two different render sizes.
       draw_data.reset = InterlockedCompareExchange(&s_sr_reset_pending, 0, 0) != 0;
@@ -5361,6 +6830,7 @@ public:
             DiagLogF("UPSCALE: DLSS Draw() failed (%ux%u -> %ux%u)", state.scene_w, state.scene_h, out_w, out_h);
          }
 #endif
+         InterlockedIncrement(&g_up_draw_fail);
          return false;
       }
 
@@ -5368,11 +6838,47 @@ public:
       // texture and writes it 1:1, so its "upscale" degenerates into a plain copy.
       ID3D11ShaderResourceView* replacement_srv = state.upscale_srv.get();
       native_device_context->PSSetShaderResources(0, 1, &replacement_srv);
+      // Display mode / paper white / peak white (pixel 0) and contrast / gamma (pixel 1) for the
+      // replacement composite shader. Magic value in w of both pixels so the shader can tell our
+      // texture from unrelated state. Refresh costs one UpdateSubresource per frame, which is why
+      // a slider change is visible immediately.
+      ID3D11ShaderResourceView* params_srv = nullptr;
+      if (EnsureCompositeParams(native_device, state))
+      {
+         const float display_params[8] = {
+            (float)(int)cb_luma_global_settings.DisplayMode,
+            s_hdr_paper_white,
+            s_hdr_peak_white,
+            12345.f,
+            s_hdr_contrast,
+            s_hdr_gamma,
+            (float)s_hdr_tonemap,
+            12345.f };
+         native_device_context->UpdateSubresource(state.composite_params.get(), 0, nullptr, display_params, 0, 0);
+#if DEVELOPMENT
+         // Once per session: proves the 2x1 texture really carries the picture parameters, so a
+         // slider that appears dead can be told apart from a shader that ignores pixel 1.
+         static bool params_logged = false;
+         if (!params_logged)
+         {
+            params_logged = true;
+            D3D11_TEXTURE2D_DESC params_desc = {};
+            state.composite_params->GetDesc(&params_desc);
+            DiagLogF("HDRPARAMS: %ux%u mode=%d paper=%.0f peak=%.0f contrast=%.3f gamma=%.3f",
+               params_desc.Width, params_desc.Height, (int)display_params[0], display_params[1],
+               display_params[2], display_params[4], display_params[5]);
+         }
+#endif
+         params_srv = state.composite_params_srv.get();
+         native_device_context->PSSetShaderResources(1, 1, &params_srv);
+      }
       (*original_draw_dispatch_func)();
+      native_device_context->PSSetShaderResources(1, 1, &params_srv /* clears t1 */);
       ID3D11ShaderResourceView* restore_srv = source_srv.get();
       native_device_context->PSSetShaderResources(0, 1, &restore_srv);
 
       state.captured = false;
+      InterlockedIncrement(&g_up_drawn);
 
       char sr_buffer[256];
       const char* composite_sr_name = (sr_it->first == SR::Type::FSR) ? "FSR 3" : (sr_it->first == SR::Type::DLSS ? "DLSS" : "SR");
@@ -5533,10 +7039,18 @@ public:
       // FSR.cpp swaps these when inverted_depth is set, so they are given normal semantics.
       draw_data.near_plane = 0.2f;
       draw_data.far_plane = 100000.f;
+#if DEVELOPMENT
+      // FSR3's debug validation (dev builds only) rejects a zero vertical FOV, and Luma treats
+      // 0 as "not supplied". This game never fills it, so give the check a plausible ~57 deg.
+      // Release builds keep passing 0, i.e. behaviour is unchanged.
+      if (draw_data.vert_fov <= 0.f)
+         draw_data.vert_fov = 1.0f;
+#endif
       // FSR RCAS strength, from the Luma panel "FSR Sharpness" slider (DLSS ignores it).
       draw_data.user_sharpness = fsr_sharpness;
-      draw_data.jitter_x = game_device_data.jitter_px[0] * g_dlss_jitter_factor;
-      draw_data.jitter_y = game_device_data.jitter_px[1] * g_dlss_jitter_factor;
+      const float jitter_to_dlss = (out_w > 0) ? (float)scene_w / (float)out_w : 1.0f;
+      draw_data.jitter_x = game_device_data.jitter_px[0] * g_dlss_jitter_factor * jitter_to_dlss;
+      draw_data.jitter_y = game_device_data.jitter_px[1] * g_dlss_jitter_factor_y * jitter_to_dlss;
       // One frame of history reset right after an in-place graph rebuild (see above).
       draw_data.reset = InterlockedCompareExchange(&s_sr_reset_pending, 0, 0) != 0;
       if (draw_data.reset)
@@ -5686,12 +7200,17 @@ public:
       // Release delivery: the same per draw learning mode 24 does in the development build.
       // No plan table, no probes: one b0 query per draw, in the frame the block is patched in,
       // because that is the only configuration that both moves the picture and stays alive.
-      if (g_matjit_mode == 24)
+      if (g_matjit_mode == 24 || g_matjit_mode >= 25)
       {
          const LONG draw_index = InterlockedIncrement(&g_patch_draw_index) - 1;
          if (draw_index == 0)
             ResetScenePlan();
-         LearnExactCbBindingNocache(native_device_context);
+         // 24 asks slot 0 only; 25+ needs the slot and the render target of every bind, because
+         // the matrix jitter only writes the passes that reach the screen (mode 44).
+         if (g_matjit_mode == 24)
+            LearnExactCbBindingNocache(native_device_context);
+         else
+            LearnExactCbBindingSlots(native_device_context);
       }
 #endif
 
@@ -6008,7 +7527,17 @@ public:
       }
 #endif
 
-      if (g_cam_readback && diag_has_ps && original_shader_hashes.Contains(taa_ps_hash, reshade::api::shader_stage::pixel))
+      // The reference matrix is the only thing mode 38 needs that the engine does not hand over
+      // for free, so the readback is on whenever the matrix carries the jitter - no file needed.
+      // Taking it every frame is what makes the patch independent of Binaries/camread.txt; the
+      // cost (4-7 ms) only appears while the jitter is enabled.
+      // Once the sticky path has identified a block it supplies the reference itself, so the
+      // readback can stop - that is the whole point of the jitsticky.txt experiment: same
+      // coverage as the readback path, without paying 4-7 ms per frame for it.
+      const bool sticky_supplies_ref = (g_sticky_enable != 0 && g_sticky_n > 0);
+      if ((g_cam_readback || g_cam_readback_forced != 0 ||
+           ((g_jitter_via_matrix && g_inject_jitter) && !sticky_supplies_ref)) &&
+          diag_has_ps && original_shader_hashes.Contains(taa_ps_hash, reshade::api::shader_stage::pixel))
       {
          std::vector<float> cam_data;
          UINT cam_first = 0, cam_num = 0;
@@ -6026,6 +7555,10 @@ public:
                if (n > kTaaCbMax)
                   n = kTaaCbMax;
                memcpy(g_taa_cb, cam_data.data(), sizeof(float) * (size_t)n);
+               // 65: the readback overwrites window 60 too, so publish it before the length that
+               // makes the patch paths use it.
+               if (n >= kRefWindow + 16)
+                  PublishJitRef(g_taa_cb + kRefWindow);
                InterlockedExchange(&g_taa_cb_len, n);
             }
          }
@@ -6060,6 +7593,594 @@ public:
 #endif
       return DrawOrDispatchOverrideType::None; // Don't cancel the original draw call
    }
+   // DIAG (HDR): mirror the composite target back and describe what is actually in it.
+   // The replacement composite PS stamps its cb13 view into the top left corner (see
+   // Composite_0xC0858664.ps_5_0.hlsl), so one read back answers both "did our shader run"
+   // and "what paper white / display mode did it see".
+   static float DiagHalfToFloat(unsigned short h)
+   {
+      const unsigned int sign = (h & 0x8000u) ? 0x80000000u : 0u;
+      unsigned int exponent = (h >> 10) & 0x1Fu;
+      unsigned int mantissa = h & 0x3FFu;
+      unsigned int bits = 0;
+      if (exponent == 0)
+      {
+         if (mantissa == 0)
+         {
+            bits = sign;
+         }
+         else
+         {
+            int e = 127 - 15 + 1;
+            while ((mantissa & 0x400u) == 0)
+            {
+               mantissa <<= 1;
+               --e;
+            }
+            mantissa &= 0x3FFu;
+            bits = sign | ((unsigned int)e << 23) | (mantissa << 13);
+         }
+      }
+      else if (exponent == 31)
+      {
+         bits = sign | 0x7F800000u | (mantissa << 13);
+      }
+      else
+      {
+         bits = sign | ((exponent - 15 + 127) << 23) | (mantissa << 13);
+      }
+      float value = 0.f;
+      memcpy(&value, &bits, sizeof(value));
+      return value;
+   }
+
+   static UINT DiagBytesPerPixel(DXGI_FORMAT format)
+   {
+      switch (format)
+      {
+      case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8;
+      case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+      case DXGI_FORMAT_R10G10B10A2_UNORM: return 4;
+      case DXGI_FORMAT_R8G8B8A8_UNORM:
+      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return 4;
+      default: return 0;
+      }
+   }
+
+   // Decodes one pixel of the staging texture into linear-ish floats.
+   static bool DiagDecodePixel(DXGI_FORMAT format, const uint8_t* pixel, float out[4])
+   {
+      switch (format)
+      {
+      case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      {
+         const unsigned short* h = reinterpret_cast<const unsigned short*>(pixel);
+         for (int i = 0; i < 4; ++i)
+            out[i] = DiagHalfToFloat(h[i]);
+         return true;
+      }
+      case DXGI_FORMAT_R32G32B32A32_FLOAT:
+         memcpy(out, pixel, sizeof(float) * 4);
+         return true;
+      case DXGI_FORMAT_R10G10B10A2_UNORM:
+      {
+         unsigned int packed = 0;
+         memcpy(&packed, pixel, sizeof(packed));
+         out[0] = (float)(packed & 0x3FFu) / 1023.f;
+         out[1] = (float)((packed >> 10) & 0x3FFu) / 1023.f;
+         out[2] = (float)((packed >> 20) & 0x3FFu) / 1023.f;
+         out[3] = (float)((packed >> 30) & 0x3u) / 3.f;
+         return true;
+      }
+      case DXGI_FORMAT_R8G8B8A8_UNORM:
+      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+         out[0] = (float)pixel[0] / 255.f;
+         out[1] = (float)pixel[1] / 255.f;
+         out[2] = (float)pixel[2] / 255.f;
+         out[3] = (float)pixel[3] / 255.f;
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   static void DiagLogCompositeTarget(ID3D11Device* device, ID3D11DeviceContext* ctx,
+      ID3D11Texture2D* source, com_ptr<ID3D11Texture2D>& staging)
+   {
+      if (device == nullptr || ctx == nullptr || source == nullptr)
+         return;
+
+      D3D11_TEXTURE2D_DESC source_desc = {};
+      source->GetDesc(&source_desc);
+      if (source_desc.SampleDesc.Count != 1 || source_desc.Width < 16 || source_desc.Height < 16)
+         return;
+
+      D3D11_TEXTURE2D_DESC staging_desc = source_desc;
+      staging_desc.Usage = D3D11_USAGE_STAGING;
+      staging_desc.BindFlags = 0;
+      staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      staging_desc.MiscFlags = 0;
+      staging_desc.MipLevels = 1;
+
+      if (staging.get() != nullptr)
+      {
+         D3D11_TEXTURE2D_DESC have = {};
+         staging->GetDesc(&have);
+         if (have.Width != staging_desc.Width || have.Height != staging_desc.Height || have.Format != staging_desc.Format)
+            staging.reset();
+      }
+      if (staging.get() == nullptr && FAILED(device->CreateTexture2D(&staging_desc, nullptr, &staging)))
+      {
+         DiagLogF("HDRDIAG: staging create failed (%ux%u fmt=%u)", source_desc.Width, source_desc.Height, (unsigned)source_desc.Format);
+         return;
+      }
+
+      ctx->CopyResource(staging.get(), source);
+
+      D3D11_MAPPED_SUBRESOURCE mapped = {};
+      if (FAILED(ctx->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)))
+      {
+         DiagLogF("HDRDIAG: map failed");
+         return;
+      }
+
+      const UINT bytes_per_pixel = DiagBytesPerPixel(source_desc.Format);
+      if (bytes_per_pixel == 0)
+      {
+         ctx->Unmap(staging.get(), 0);
+         DiagLogF("HDRDIAG: unsupported format %u", (unsigned)source_desc.Format);
+         return;
+      }
+
+      const UINT stride = 16; // every 16th pixel in both axes, enough for min/max/mean
+      double sum[3] = { 0, 0, 0 };
+      float lo[3] = { 1e9f, 1e9f, 1e9f };
+      float hi[3] = { -1e9f, -1e9f, -1e9f };
+      long long samples = 0;
+      long long above_one = 0;
+      for (UINT y = 0; y < source_desc.Height; y += stride)
+      {
+         const uint8_t* row = reinterpret_cast<const uint8_t*>(mapped.pData) + (size_t)y * mapped.RowPitch;
+         for (UINT x = 0; x < source_desc.Width; x += stride)
+         {
+            float rgba[4] = {};
+            if (!DiagDecodePixel(source_desc.Format, row + (size_t)x * bytes_per_pixel, rgba))
+               continue;
+            for (int c = 0; c < 3; ++c)
+            {
+               sum[c] += rgba[c];
+               lo[c] = (std::min)(lo[c], rgba[c]);
+               hi[c] = (std::max)(hi[c], rgba[c]);
+            }
+            const float peak = (std::max)(rgba[0], (std::max)(rgba[1], rgba[2]));
+            if (peak > 1.f)
+               ++above_one;
+            ++samples;
+         }
+      }
+
+      float corner[4] = {};
+      float center[4] = {};
+      {
+         const uint8_t* row = reinterpret_cast<const uint8_t*>(mapped.pData);
+         DiagDecodePixel(source_desc.Format, row + 4 * bytes_per_pixel, corner);
+         const uint8_t* middle_row = row + (size_t)(source_desc.Height / 2) * mapped.RowPitch;
+         DiagDecodePixel(source_desc.Format, middle_row + (size_t)(source_desc.Width / 2) * bytes_per_pixel, center);
+      }
+
+      ctx->Unmap(staging.get(), 0);
+
+      if (samples == 0)
+         return;
+      DiagLogF("HDRDIAG: target=%ux%u fmt=%u samples=%lld | R %.4f..%.4f avg %.4f | G %.4f..%.4f avg %.4f | B %.4f..%.4f avg %.4f | >1.0 %.1f%%",
+         source_desc.Width, source_desc.Height, (unsigned)source_desc.Format, samples,
+         lo[0], hi[0], sum[0] / (double)samples,
+         lo[1], hi[1], sum[1] / (double)samples,
+         lo[2], hi[2], sum[2] / (double)samples,
+         100.0 * (double)above_one / (double)samples);
+      // Marker: DisplayMode * 0.25, paper white / 4096, peak white / 4096.
+      DiagLogF("HDRDIAG: probe pixel=(%.4f %.4f %.4f %.4f) -> mode=%.2f paper=%.1f peak=%.1f | center=(%.4f %.4f %.4f)",
+         corner[0], corner[1], corner[2], corner[3], corner[0] * 4.f, corner[1] * 4096.f, corner[2] * 4096.f,
+         center[0], center[1], center[2]);
+   }
+
+   // One place for "which writer does this matjit mode select". The release reader used to skip
+   // this entirely, so a released build could set the mode without the flags the mode needs
+   // (44 without the column shift writes a shear, not a translation). 39..46 are aliases of 38
+   // with different flags and are folded into 38 here, so the unmap hook only has to know 38.
+   static void ApplyMatJitModeSettings(int mode)
+   {
+      if (mode < 0 || mode > 46)
+         mode = 0;
+      g_ref_swap_axes = (mode == 39);
+      g_ref_column_shift = (mode == 41 || mode == 43 || mode == 44 || mode == 45 || mode == 46);
+      g_ref_only_rt = (mode == 42 || mode == 43 || mode == 44 || mode == 45);
+      g_p42_pair_big = (mode == 44 || mode == 45);
+      g_p42_all = (mode == 45);
+      g_patch_every_map = (mode == 15 || mode == 22 || mode == 23 || mode == 32 ||
+         mode == 34 || mode == 35 || mode == 38 || mode == 44 || mode == 45 || mode == 46);
+      if (mode == 39 || mode == 41 || mode == 42 || mode == 43 || mode == 44 ||
+         mode == 45 || mode == 46)
+         mode = 38;
+      g_v2_require_pos = (mode == 35) ? 1 : 0;
+      InterlockedExchange(&g_matjit_mode, mode);
+   }
+
+   // Frame boundary half of the sticky delivery: staleness, the identification window and its
+   // commit, and the "retry later" timer. Runs once per frame from OnPresent in both builds.
+   static void StickyTick(void)
+   {
+      const LONG frame = g_pass_frame_id;
+
+      // Motion gate, fed by the reference matrix itself: whatever filled g_taa_cb window 60 this
+      // frame (the readback, or the identified sticky block) is the engine's unjittered view
+      // projection, so "did it change since last frame" is the camera's own motion.
+      if (g_taa_cb_len >= kRefWindow + 16)
+      {
+         float cur[16];
+         SnapshotJitRef(cur);   // 65: a torn read here would fake camera motion
+         bool moved = false;
+         if (g_jit_prev_valid != 0)
+         {
+            for (int i = 0; i < 16; ++i)
+            {
+               const float a = g_jit_prev_ref[i];
+               const float b = cur[i];
+               const float scale = (fabsf(a) > 1.0f) ? fabsf(a) : 1.0f;
+               if (fabsf(a - b) > 1e-6f * scale)
+               {
+                  moved = true;
+                  break;
+               }
+            }
+         }
+         memcpy(g_jit_prev_ref, cur, 64);
+         InterlockedExchange(&g_jit_prev_valid, 1);
+         InterlockedIncrement(&g_sticky_samples);
+         if (moved)
+         {
+            InterlockedIncrement(&g_sticky_moved_events);
+            InterlockedExchange(&g_cam_moved_frame, frame);
+         }
+      }
+
+      // The sticky delivery is an experiment behind jitsticky.txt; the default path is the per
+      // frame content match, which does not need an identification at all.
+      if (g_sticky_enable == 0)
+      {
+         if (g_sticky_identify != 0)
+         {
+            InterlockedExchange(&g_sticky_identify, 0);
+            InterlockedExchange(&g_cam_readback_forced, 0);
+         }
+         return;
+      }
+
+      // jitsticky=2: with a table published there is nothing to identify. Three things send it
+      // back to the scan window - no entry covered for kStickyDeadFrames (the pool handles were
+      // recycled), a miss rate above kStickyMissPct over one 240 frame window (the offsets moved
+      // inside a live pool), or kStickyRescanFrames passing (fallback: a scene change that keeps
+      // the handles alive would otherwise never be noticed).
+      if (g_sticky_enable == 2 && StickyTableLive() != nullptr)
+      {
+         // Another matjit mode does not deliver, so nothing would cover the table and every entry
+         // would look dead: keep the table as it is until mode 38 is back.
+         if (g_matjit_mode != 38)
+            return;
+         // 52: split the window miss instead of only counting it. Walk the published table run by
+         // run of handle and popcount the seen bits of the frame that just ended. A run with no
+         // covered entry at all is "the handle went away" (pool reallocated); a run with some is
+         // "these offsets are dead" (the ring moved under the table). Content misses are counted at
+         // the delivery itself, where the bytes can be compared.
+         {
+            StickyTable* tp = StickyTableLive();
+            const LONG tn = tp->n;
+            LONG stale = 0;
+            LONG gone = 0;
+            LONG i = 0;
+            while (i < tn)
+            {
+               LONG j = i + 1;
+               while (j < tn && tp->e[j].handle == tp->e[i].handle)
+                  ++j;
+               LONG cov = 0;
+               for (LONG k = i; k < j; ++k)
+                  if (g_shit_seen[k >> 5] & (LONG)(1u << (k & 31)))
+                     ++cov;
+               if (cov == 0)
+                  gone += j - i;
+               else
+                  stale += (j - i) - cov;
+               i = j;
+            }
+            InterlockedExchange(&g_shit_stale, stale);
+            InterlockedExchange(&g_shit_handle_gone, gone);
+            for (int s = 0; s < kShitSeenWords; ++s)
+               InterlockedExchange(&g_shit_seen[s], 0);
+         }
+         // 56: tablediag. The one line a screenshot can be paired with: what the frame that just
+         // ended delivered, and which passes the table is built from. w is the entries written (from
+         // the wrote bitmap, so a block covered by twenty maps counts once), h the handles those
+         // writes were spread over, wrts the same writes grouped by the pass each entry was recorded
+         // against, fs/fx the offset fingerprint, rtq the table's own pass mix at commit.
+         {
+            const LONG fc = (LONG)InterlockedExchange(&g_shit_frame_cov, 0);
+            const LONG fm = (LONG)InterlockedExchange(&g_shit_frame_miss, 0);
+            if (g_tablediag != 0 && (frame % 30) == 0)
+            {
+               const LONG64 gt = InterlockedExchange64(&g_shit_gated, 0);
+               StickyTable* td = StickyTableLive();
+               const LONG tn = td->n;
+               LONG tw = 0;
+               LONG th = 0;
+               LONG wrt[4] = {0, 0, 0, 0};
+               uint32_t fsum = 0;
+               uint32_t fxor = 0;
+               LONG i = 0;
+               while (i < tn)
+               {
+                  LONG j = i + 1;
+                  while (j < tn && td->e[j].handle == td->e[i].handle)
+                     ++j;
+                  int bucket = 3;
+                  for (int r = 0; r < 3; ++r)
+                     if (g_shit_rt_cnt[r] != 0 && td->e[i].rt0 == g_shit_rt[r])
+                        bucket = r;
+                  LONG run_w = 0;
+                  for (LONG k = i; k < j; ++k)
+                  {
+                     fsum += (uint32_t)(td->e[k].offset >> 4);
+                     fxor ^= (uint32_t)(td->e[k].offset ^ td->e[k].rt0);
+                     if (k < kStickyTableMax && (g_shit_wrote[k >> 5] & (LONG)(1u << (k & 31))))
+                        ++run_w;
+                  }
+                  if (run_w > 0)
+                  {
+                     ++th;
+                     wrt[bucket] += run_w;
+                     tw += run_w;
+                  }
+                  i = j;
+               }
+               SYSTEMTIME st;
+               GetLocalTime(&st);
+               char td_line[400];
+               sprintf_s(td_line, "[Luma] SR: tablediag f=%ld %02d:%02d:%02d.%03d w=%ld h=%ld e=%ld cov=%ld miss=%ld g=%lld wrts=%ld,%ld,%ld,o%ld fs=%08lX fx=%08lX rtq=%llX:%ld,%llX:%ld,%llX:%ld",
+                  (long)frame, (int)st.wHour, (int)st.wMinute, (int)st.wSecond, (int)st.wMilliseconds,
+                  (long)tw, (long)th, (long)tn, (long)fc, (long)fm, (long long)gt,
+                  (long)wrt[0], (long)wrt[1], (long)wrt[2], (long)wrt[3],
+                  (unsigned long)fsum, (unsigned long)fxor,
+                  (unsigned long long)g_shit_rt[0], (long)g_shit_rt_cnt[0],
+                  (unsigned long long)g_shit_rt[1], (long)g_shit_rt_cnt[1],
+                  (unsigned long long)g_shit_rt[2], (long)g_shit_rt_cnt[2]);
+               reshade::log::message(reshade::log::level::info, td_line);
+            }
+            for (int s = 0; s < kShitSeenWords; ++s)
+               InterlockedExchange(&g_shit_wrote[s], 0);
+         }
+         LONG reason = 0;
+         if (frame - g_shit_last_cov_frame > kStickyDeadFrames)
+            reason = 1;
+         else if (frame - g_shit_pub_frame >= kStickyRescanFrames)
+            reason = 3;
+         // Only this table's own deliveries count: the window counters are zeroed by the commit, so
+         // the totals of the tables before it (or the reference refresh, which covers entries
+         // without delivering anything) can no longer pin the ratio at 99.9% forever.
+         // The clock is reset by StickyTableCommit too: a window that starts in the middle of a
+         // 240 frame period used to hand the trigger a fraction of a window of samples, and cov>500
+         // was then reached by the short window itself - the rebuild kept shortening the next
+         // window it was decided on (50 §3.2).
+         if ((InterlockedIncrement(&g_shit_miss_tick) % 240) == 0)
+         {
+            const LONG cov = (LONG)InterlockedExchange(&g_shit_win_cov, 0);
+            const LONG miss = (LONG)InterlockedExchange(&g_shit_win_miss, 0);
+            if (reason == 0 && cov > 500 && (long long)miss * 100 > (long long)cov * kStickyMissPct)
+               reason = 4;
+            // 52: one line per window whatever the trigger decides, so the split is on record even
+            // while the picture is still bad and the rebuild never fires.
+            StickyLog("[Luma] SR: sticky table window cov=%ld miss=%ld(%ld%%) stale=%ld gone=%ld refunc=%ld n=%ld f=%ld",
+               (long)cov, (long)miss, (long)((cov > 0) ? (miss * 100 / cov) : 0),
+               (long)g_shit_stale, (long)g_shit_handle_gone,
+               (long)InterlockedExchange(&g_shit_ref_unconfirmed, 0),
+               (long)StickyTableLive()->n, (long)frame);
+         }
+         if (reason != 0 && g_shit_scanning == 0 && frame >= g_shit_scan_cooldown)
+         {
+            StickyLog("[Luma] SR: sticky table rebuild reason=%ld cov=%lld miss=%lld stale=%ld gone=%ld f=%ld keep=1",
+               (long)reason, (long long)g_shit_covered, (long long)g_shit_miss,
+               (long)g_shit_stale, (long)g_shit_handle_gone, (long)frame);
+            // 57: the table is NOT unpublished here. It keeps delivering while the sweep learns the
+            // new addresses and only a successful commit swaps the pointer; taking it down is what
+            // handed the picture to the sweep for 39% of the 56 run (26 windows, 161 s, the longest
+            // 116 s at 16 fps).
+            InterlockedExchange(&g_shit_scanning, 1);
+            InterlockedExchange(&g_shit_scan.n, 0);
+            InterlockedExchange(&g_sticky_attempt_frame, frame - 700);
+            InterlockedExchange(&g_sticky_staged, 0);
+            InterlockedExchange(&g_sticky_ident_frames, 0);
+         }
+         // While the scan is open the table stays published, so the monitor above keeps running (the
+         // tablediag line must not disappear) and the window is closed by the code below.
+         if (g_shit_scanning == 0)
+            return;
+      }
+
+      // A block that has not been written for 120 frames belongs to a pool that went away (scene
+      // change, load screen), so the set goes and identification restarts.
+      if (g_sticky_enable != 2 && g_sticky_n > 0)
+      {
+         LONG live = 0;
+         for (int i = 0; i < 4; ++i)
+         {
+            if (g_sticky[i].state != 1)
+               continue;
+            if (frame - g_sticky[i].last_frame > 120)
+            {
+               memset(&g_sticky[i], 0, sizeof(StickyCam));
+               continue;
+            }
+            ++live;
+         }
+         if (live == 0)
+         {
+            InterlockedExchange(&g_sticky_n, 0);
+            InterlockedExchange(&g_sticky_staged, 0);
+            InterlockedExchange(&g_sticky_ident_frames, 0);
+            InterlockedExchange(&g_sticky_attempt_frame, frame - 600);
+            StickyLog("[Luma] SR: sticky lost (no write for 120 frames), re-identify off0..3=%llu,%llu,%llu,%llu w=%ld maps=%ld mh=%ld mr=%ld mc=%ld",
+               (unsigned long long)g_sticky[0].offset, (unsigned long long)g_sticky[1].offset,
+               (unsigned long long)g_sticky[2].offset, (unsigned long long)g_sticky[3].offset,
+               (long)g_sticky_writes, (long)g_sticky_regions, (long)g_sticky_miss_handle,
+               (long)g_sticky_miss_region, (long)g_sticky_miss_content);
+         }
+      }
+
+      // Only the ref38 writer is replaced by the sticky path, and it needs a reference matrix, so
+      // the readback is forced for the identification window and dropped again afterwards.
+      if (g_matjit_mode != 38)
+      {
+         if (g_sticky_identify != 0)
+         {
+            InterlockedExchange(&g_sticky_identify, 0);
+            InterlockedExchange(&g_cam_readback_forced, 0);
+            InterlockedExchange(&g_sticky_staged, 0);
+            InterlockedExchange(&g_sticky_ident_frames, 0);
+            // Re-arm at once: a switch file being rewritten (jitter_on.txt goes 3 -> 0 -> 3 for a
+            // single poll) leaves the mode at 0 for a frame, and that must not cost the next 600
+            // frames of identification.
+            InterlockedExchange(&g_sticky_attempt_frame, frame - 600);
+         }
+         return;
+      }
+
+      if (g_sticky_n > 0)
+         return;
+
+      // 57: after three scan windows in a row that learned nothing, stay away from the sweep for
+      // kStickyRescanFrames. The old table keeps delivering meanwhile, which is the whole point.
+      if (g_sticky_enable == 2 && frame < g_shit_scan_cooldown)
+         return;
+
+      if (g_sticky_identify != 0)
+      {
+         // jitsticky=2: the window closes once kStickyScanFrames frames produced hits, or at the
+         // deadline. The scan is the expensive sweep, so it is kept as short as the record allows.
+         if (g_sticky_enable == 2)
+         {
+            const LONG have = (g_shit_scan.n > kStickyTableMax) ? kStickyTableMax : g_shit_scan.n;
+            if (have > 0)
+               InterlockedIncrement(&g_sticky_ident_frames);
+            const bool enough = (have >= 8 && g_sticky_ident_frames >= kStickyScanFrames);
+            if (!enough && frame < g_sticky_deadline)
+               return;
+            // 57: whether this window replaced a table that is still published (a rescan) or was
+            // the first identification of the session. Only the former is aborted after three
+            // failures - the initial one has no table to fall back to and just retries.
+            const bool had_live = (g_shit_scanning != 0);
+            const LONG committed = StickyTableCommit(frame);
+            if (committed > 0)
+            {
+               StickyLog("[Luma] SR: sticky table committed n=%ld scan=%ld f=%ld", 
+                  (long)committed, (long)have, (long)frame);
+               // The reference this table was accepted against, for the identfail line's refdev.
+               for (int i = 0; i < 16; ++i)
+                  g_ident_ref_ok[i] = g_taa_cb[kRefWindow + i];
+               InterlockedExchange(&g_ident_ref_ok_valid, 1);
+               InterlockedExchange(&g_shit_scan_fail, 0);
+            }
+            else
+            {
+               const LONG fails = had_live ? InterlockedIncrement(&g_shit_scan_fail) : 0;
+               StickyLog("[Luma] SR: sticky table FAILED scan=%ld len=%ld cam=%ld binds=%d fails=%ld live=%ld blk=%ld p42drop=%ld",
+                  (long)have, (long)g_taa_cb_len, (long)g_taa_cam_valid, g_scene_bind_count,
+                  (long)fails, (long)(had_live ? 1 : 0), (long)g_ident_probe_blocks,
+                  (long)g_ident_probe_p42drop);
+               if (g_sticky_enable == 2)
+                  StickyLogIdentFail(have, fails);
+               if (had_live && fails >= 3)
+               {
+                  // 57: three windows in a row learned nothing. Stop sweeping, leave the old table
+                  // delivering and come back after kStickyRescanFrames instead of pinning the run at
+                  // the sweep's frame rate (56: 116 s at 16 fps).
+                  InterlockedExchange(&g_shit_scan_fail, 0);
+                  InterlockedExchange(&g_shit_scan_cooldown, frame + kStickyRescanFrames);
+                  InterlockedExchange(&g_sticky_attempt_frame, frame + kStickyRescanFrames);
+               }
+               else
+                  InterlockedExchange(&g_sticky_attempt_frame, frame);
+            }
+            InterlockedExchange(&g_shit_scanning, 0);
+            InterlockedExchange(&g_sticky_identify, 0);
+            InterlockedExchange(&g_cam_readback_forced, 0);
+            return;
+         }
+
+         const LONG staged = g_sticky_staged;
+         if (staged > 0)
+            InterlockedIncrement(&g_sticky_ident_frames);
+         const bool full = (staged >= 4);
+         const bool settled = (staged > 0 && g_sticky_ident_frames >= 2);
+         const bool expired = (frame >= g_sticky_deadline);
+         if (!full && !settled && !expired)
+            return;
+         if (staged > 0)
+         {
+            for (LONG i = 0; i < staged && i < 4; ++i)
+            {
+               InterlockedExchange(&g_sticky[i].state, 1);
+               // Stamp the entry with the frame it was found in. Without this the first staleness
+               // check (last_frame == -1) throws the whole set away on the very next boundary,
+               // which is exactly the "identified then lost 20 ms later" loop.
+               InterlockedExchange(&g_sticky[i].last_frame, frame);
+            }
+            InterlockedExchange(&g_sticky_n, staged);
+            StickyLog("[Luma] SR: sticky identified n=%ld h0=%llX off0=%llu", (long)staged,
+               (unsigned long long)g_sticky[0].handle, (unsigned long long)g_sticky[0].offset);
+         }
+         else
+         {
+            StickyLog("[Luma] SR: sticky identify FAILED len=%ld cam=%ld p40=%d big=%d binds=%d",
+               (long)g_taa_cb_len, (long)g_taa_cam_valid, g_p40_hit_rt_n, g_p42_big_n,
+               g_scene_bind_count);
+            InterlockedExchange(&g_sticky_attempt_frame, frame);
+         }
+         InterlockedExchange(&g_sticky_identify, 0);
+         InterlockedExchange(&g_cam_readback_forced, 0);
+         return;
+      }
+
+      if (frame - g_sticky_attempt_frame <= 600)
+         return;
+      // Do NOT wait for the pass table here. It is built by the unmap path out of
+      // ProbeSceneCbRef40Window, which needs g_taa_cam_valid, which needs the camera readback,
+      // which is only forced while this window is open: waiting closes the circle and the
+      // identification never starts. Opening the window first is what unblocks all three - the
+      // readback fills in the first frame, the table on the next 60 frame report, and the writer
+      // only starts producing records after that (staged stays 0 meanwhile, the 180 frame
+      // deadline covers one report cycle).
+      if (g_ref_only_rt && g_p42_big_n == 0)
+      {
+         static LONG s_wait_logged = 0;
+         if (InterlockedExchange(&s_wait_logged, 1) == 0)
+            StickyLog("[Luma] SR: sticky window opened with an empty pass table (len=%ld cam=%ld p40=%d)",
+               (long)g_taa_cb_len, (long)g_taa_cam_valid, g_p40_hit_rt_n);
+      }
+      InterlockedExchange(&g_sticky_attempt_frame, frame);
+      InterlockedExchange(&g_sticky_staged, 0);
+      InterlockedExchange(&g_sticky_ident_frames, 0);
+      for (int i = 0; i < 4; ++i)
+         memset(&g_sticky[i], 0, sizeof(StickyCam));
+      // jitsticky=2 scans into the table, not into the four slots, and closes the window itself
+      // after kStickyScanFrames record frames, so its deadline is only a fallback.
+      InterlockedExchange(&g_shit_scan.n, 0);
+      IdentProbeReset();
+      const LONG deadline = frame + ((g_sticky_enable == 2) ? (LONG)kStickyScanFrames * 6 : 180);
+      InterlockedExchange(&g_sticky_deadline, deadline);
+      InterlockedExchange(&g_sticky_identify, 1);
+      InterlockedExchange(&g_cam_readback_forced, 1);
+      StickyLog("[Luma] SR: sticky identify start (deadline %ld)", (long)deadline);
+   }
+
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
       // Frame boundary: the only safe place to tear down and rebuild engine resources.
@@ -6071,6 +8192,57 @@ public:
       if (s_sr_cooldown_frames > 0)
          InterlockedDecrement(&s_sr_cooldown_frames);
       auto& game_device_data = GetGameDeviceData(device_data);
+
+      // DIAG (HDR): one line per ~4 s describing the display path (DisplayMode / swapchain
+      // upgrade / compiled encode defines / whether Luma's display composition shader made it
+      // in) and why the upscaler did or did not run this session (cumulative counters).
+      {
+         static int s_diag_tick = 0;
+         if ((++s_diag_tick % 240) == 10)
+         {
+            char diag_buffer[512];
+            sprintf_s(diag_buffer,
+               "[Luma] DIAG: mode=%d upgrade=%d paper=%.0f peak=%.0f post=%d vanilla=%d gamma=%d gamut=%d early=%d ui=%d dispComp=%d compRan=%d pp=%d | SR calls=%ld drawn=%ld noCapture=%ld cooldown=%ld noRtv=%ld size=%ld updSet=%ld drawFail=%ld",
+               (int)cb_luma_global_settings.DisplayMode, (int)swapchain_upgrade_type,
+               cb_luma_global_settings.ScenePaperWhite, cb_luma_global_settings.ScenePeakWhite,
+               (int)GetShaderDefineCompiledNumericalValue(POST_PROCESS_SPACE_TYPE_HASH),
+               (int)GetShaderDefineCompiledNumericalValue(VANILLA_ENCODING_TYPE_HASH),
+               (int)GetShaderDefineCompiledNumericalValue(GAMMA_CORRECTION_TYPE_HASH),
+               (int)GetShaderDefineCompiledNumericalValue(GAMUT_MAPPING_TYPE_HASH),
+               (int)GetShaderDefineCompiledNumericalValue(EARLY_DISPLAY_ENCODING_HASH),
+               (int)GetShaderDefineCompiledNumericalValue(UI_DRAW_TYPE_HASH),
+               device_data.native_pixel_shaders.contains(CompileTimeStringHash("Display Composition")) ? 1 : 0,
+               device_data.display_composition_texture.get() != nullptr ? 1 : 0,
+               device_data.has_drawn_main_post_processing ? 1 : 0,
+               (long)g_up_calls, (long)g_up_drawn, (long)g_up_no_capture, (long)g_up_cooldown,
+               (long)g_up_no_rtv, (long)g_up_size, (long)g_up_settings, (long)g_up_draw_fail);
+            reshade::log::message(reshade::log::level::info, diag_buffer);
+         }
+      }
+#if DEVELOPMENT
+      // DIAG (HDR): every 240th frame, mirror what the replacement composite shader wrote
+      // and read it back. Blocking (CopyResource + Map), so it must never ship in release.
+      {
+         static int s_hdr_tick = 0;
+         if ((++s_hdr_tick % 240) == 40)
+         {
+            com_ptr<ID3D11DeviceContext> immediate_context;
+            native_device->GetImmediateContext(&immediate_context);
+            DiagLogCompositeTarget(native_device, immediate_context.get(),
+               game_device_data.upscale.composite_target.get(), game_device_data.upscale.composite_readback);
+
+            // What is actually bound at b13 right now, and does it match Luma's buffer?
+            if (immediate_context.get() != nullptr)
+            {
+               com_ptr<ID3D11Buffer> bound;
+               immediate_context->PSGetConstantBuffers(13, 1, &bound);
+               DiagLogF("HDRDIAG: b13 bound=%p luma=%p match=%d", (void*)bound.get(),
+                  (void*)device_data.luma_global_settings.get(),
+                  bound.get() != nullptr && bound.get() == device_data.luma_global_settings.get());
+            }
+         }
+      }
+#endif // DEVELOPMENT
       // A panel switch between DLSS and FSR keeps our upscale state (a full size
       // output texture plus a captured MV/depth pair) from the previous backend.
       // Drop it so the new backend starts from a clean capture instead of being
@@ -6227,6 +8399,7 @@ public:
       g_cur_draw_index = -1;
       g_frame_draw_index = 0;
       ++g_pass_frame_id;
+      StickyTick();
 #endif
 #if !DEVELOPMENT
       // Frame boundary for the release delivery. The binding table is rebuilt every frame, so
@@ -6234,6 +8407,7 @@ public:
       // uses are read here so a released build can be A/B tested without a rebuild.
       g_patch_draw_index = 0;
       ++g_pass_frame_id;
+      StickyTick();
       {
          static int s_cfg_tick = 0;
          if ((++s_cfg_tick % 20) == 0)
@@ -6263,9 +8437,11 @@ public:
                {
                   g_matjit_px[0] = px;
                   g_matjit_px[1] = (got >= 3) ? py : 0.0f;
-                  if (mode < 0 || mode > 24)
-                     mode = 0;
-                  InterlockedExchange(&g_matjit_mode, mode);
+                  // 44 is the matrix jitter's mode; the shared helper sets the flags it needs
+                  // and folds it into 38. Skipping that here is what kept a released build from
+                  // ever writing a correct shift.
+                  g_matjit_mode_auto = false;
+                  ApplyMatJitModeSettings(mode);
                }
                fclose(mat_toggle);
             }
@@ -6277,10 +8453,71 @@ public:
          if ((++s_report_tick % 240) == 0)
          {
             char buffer[192];
-            sprintf_s(buffer, "[Luma] SR: camera patch mode=%ld px=%.3f %.3f binds=%d writes=%ld",
+            sprintf_s(buffer, "[Luma] SR: camera patch mode=%ld px=%.3f %.3f binds=%d writes=%ld patch_off=%ld",
                (long)g_matjit_mode, g_matjit_px[0], g_matjit_px[1], g_scene_bind_count,
-               (long)g_patch_written);
+               (long)g_patch_written, (long)g_patch_off);
             reshade::log::message(reshade::log::level::info, buffer);
+            // 44: the one line that says whether the jitter is really running. writes is the ref38
+            // writer's count since the last report (a full scene is a few thousand blocks per
+            // frame, so a value in the single digits means the patch is only hitting a handful),
+            // ref is the reference matrix length (>0 proves the readback ran), active is the
+            // offset that was applied on the frame just rendered.
+            {
+               char jit_buffer[256];
+               const int jit_active = (g_matjit_px[0] != 0.0f || g_matjit_px[1] != 0.0f) ? 1 : 0;
+               const LONG jit_writes = InterlockedExchange(&g_ref38_written, 0);
+               // 65: torn = reader attempts that overlapped a reference publish and were retried.
+               // Non-zero proves the race this build removes was actually firing.
+               const LONG jit_torn = InterlockedExchange(&g_jit_ref_tears, 0);
+               const LONG jit_spins = InterlockedExchange(&g_jit_ref_spins, 0);
+               const LONG jit_refused = InterlockedExchange(&g_jit_ref_refused, 0);
+               const LONG jit_jumps = InterlockedExchange(&g_jit_ref_jumps, 0);
+               sprintf_s(jit_buffer, "[Luma] SR: jit mode=%ld writes=%ld moved=%ld active=%d ref=%ld torn=%ld spins=%ld jrej=%ld jjmp=%ld",
+                  (long)g_matjit_mode, (long)jit_writes, (long)g_cam_moved_frame, jit_active,
+                  (long)g_taa_cb_len, (long)jit_torn, (long)jit_spins, (long)jit_refused, (long)jit_jumps);
+               reshade::log::message(reshade::log::level::info, jit_buffer);
+            }
+            // 44: the sticky delivery has to be verifiable in a release build, which has no diag
+            // log. active = the offset that was actually applied on the frame just rendered.
+            char sticky_buffer[320];
+            const int sticky_active = (g_matjit_px[0] != 0.0f || g_matjit_px[1] != 0.0f) ? 1 : 0;
+            // The miss counters are per map x entry, so their absolute value is meaningless; the
+            // change over one report is what says which assumption broke. Same for the gate:
+            // "ms>0 && mv==0" is a gate that really closes, "ms==0" is a starved gate.
+            const LONG period_mh = InterlockedExchange(&g_sticky_miss_handle, 0);
+            const LONG period_mr = InterlockedExchange(&g_sticky_miss_region, 0);
+            const LONG period_mc = InterlockedExchange(&g_sticky_miss_content, 0);
+            const LONG period_ms = InterlockedExchange(&g_sticky_samples, 0);
+            const LONG period_mv = InterlockedExchange(&g_sticky_moved_events, 0);
+            sprintf_s(sticky_buffer, "[Luma] SR: sticky n=%d h0=%llX off0=%llu active=%d moved=%ld len=%ld cam=%ld p40=%d big=%d staged=%ld ident=%ld w=%ld maps=%ld mh=%ld mr=%ld mc=%ld ms=%ld mv=%ld",
+               (int)g_sticky_n, (unsigned long long)g_sticky[0].handle,
+               (unsigned long long)g_sticky[0].offset, sticky_active, (long)g_cam_moved_frame,
+               (long)g_taa_cb_len, (long)g_taa_cam_valid, g_p40_hit_rt_n, g_p42_big_n,
+               (long)g_sticky_staged, (long)g_sticky_identify,
+               (long)g_sticky_writes, (long)g_sticky_regions,
+               (long)period_mh, (long)period_mr, (long)period_mc, (long)period_ms, (long)period_mv);
+            reshade::log::message(reshade::log::level::info, sticky_buffer);
+            // 47: the hit table path. n = published entries, cov/miss are lifetime counters (the
+            // rebuild trigger compares them over 240 frame windows), w = blocks written from the
+            // table. "cov" not moving means no map covers a single entry, i.e. the handles rotated.
+            if (g_sticky_enable == 2)
+            {
+               char table_buffer[384];
+               StickyTable* live = StickyTableLive();
+               // 52: n is now one frame of writes (~400) instead of four, cov/miss are 64 bit, and
+               // the miss is split into content / stale / handle gone so a bad window says why.
+               // 57: pubstale = frames since the published table was committed. It is the one number
+               // that says the run is delivering from an old table while a scan is open (pubstale
+               // climbing with scan=1) instead of having lost the table entirely (pub=0).
+               const LONG pubstale = (g_shit_pub_frame > 0) ? ((LONG)g_pass_frame_id - (LONG)g_shit_pub_frame) : -1;
+               sprintf_s(table_buffer, "[Luma] SR: sticky table n=%ld cov=%lld miss=%lld alrdy=%lld w=%lld pub=%ld pubstale=%ld scan=%ld fails=%ld lastcov=%ld win=%ld/%ld stale=%ld gone=%ld refunc=%ld",
+                  (long)((live != nullptr) ? live->n : 0), (long long)g_shit_covered, (long long)g_shit_miss,
+                  (long long)g_shit_already, (long long)g_shit_writes, (long)g_shit_pub_frame,
+                  (long)pubstale, (long)g_shit_scanning, (long)g_shit_scan_fail,
+                  (long)g_shit_last_cov_frame, (long)g_shit_win_cov, (long)g_shit_win_miss,
+                  (long)g_shit_stale, (long)g_shit_handle_gone, (long)g_shit_ref_unconfirmed);
+               reshade::log::message(reshade::log::level::info, table_buffer);
+            }
          }
       }
 #endif
@@ -6291,12 +8528,41 @@ public:
       // Advance the jitter phase once per frame. Quantised to 1/16 px because the D3D11
       // rasterizer snaps the viewport origin to a fixed-point sub-pixel grid, so anything
       // finer would be silently rounded and would no longer match what we tell DLSS.
-      ++game_device_data.jitter_frame;
-      const float jx = HaltonSeq(game_device_data.jitter_frame, 2) - 0.5f;
-      const float jy = HaltonSeq(game_device_data.jitter_frame, 3) - 0.5f;
+      // g_jitter_hold pins the sequence to one index, so the geometry offset is identical on
+      // every frame and any motion left in the output is DLSS failing to compensate it.
+      if (g_jitter_hold <= 0)
+         ++game_device_data.jitter_frame;
+      const uint32_t jitter_index = (g_jitter_hold > 0) ? (uint32_t)g_jitter_hold
+                                                        : game_device_data.jitter_frame;
+      const float jx = HaltonSeq(jitter_index, 2) - 0.5f;
+      const float jy = HaltonSeq(jitter_index, 3) - 0.5f;
       // Whatever we hand DLSS must match what was actually applied to the rasterizer,
       // so both go to zero together.
-      const bool use_jitter = g_inject_jitter && !g_jitter_force_zero;
+      //
+      // Camera motion gate: a standing camera has no history for the jitter to fight, so
+      // jittering it only makes DLSS resample a still image - which is exactly the residual
+      // shimmer 43 measured (on 2.14..2.33 vs off 1.53). The unjittered matrix is compared frame
+      // to frame while the sticky blocks are live, so "did the camera move" costs nothing.
+      // Two frames of grace, otherwise stopping would snap the jitter off between two frames
+      // drawn with different offsets, which is a visible jump.
+      bool motion_allows_jitter = true;
+      const LONG sticky_motion_mode = g_sticky_motion_mode;
+      if (sticky_motion_mode == 1)
+         motion_allows_jitter = true;
+      else if (sticky_motion_mode == 2)
+         motion_allows_jitter = false;
+      else
+      {
+         // Bootstrap: the gate is fed by the sticky blocks, and the sticky blocks can only be
+         // identified from a writer that actually shifts (dx != 0), so the identification window
+         // itself has to count as moving. Only the window, though: after a failed window
+         // (g_sticky_n still 0, identify 0) jitter must be off, otherwise DLSS is told about a
+         // sub-pixel offset the geometry never received - a ghost compensation, worse than no
+         // jitter at all.
+         motion_allows_jitter = (g_sticky_identify != 0) ||
+            (g_pass_frame_id - g_cam_moved_frame) <= 2;
+      }
+      const bool use_jitter = g_inject_jitter && !g_jitter_force_zero && motion_allows_jitter;
       // g_jitter_scale multiplies the amplitude on both sides at once (the geometry patch reads
       // the same jitter_px this hands to DLSS). A large amplitude is the cheapest way to tell
       // "DLSS compensates the jitter" (image stays sharp and still) from "DLSS ignores it" (the
@@ -6313,8 +8579,22 @@ public:
          // The delivery mode now comes from matjit.txt like any other (it used to be forced to
          // mode 24 here, which is why A9 jitter only ever ran the dead path); only the pixel
          // offset is taken from the jitter, so the file cannot fight DLSS for it.
+         // With no matjit.txt the delivery falls back to 44 (every heavy pass, column shift),
+         // so turning jitter on is a single file: jitter_on.txt = 3.
+         if (g_matjit_mode == 0)
+         {
+            ApplyMatJitModeSettings(44);
+            g_matjit_mode_auto = true;
+         }
          g_matjit_px[0] = game_device_data.jitter_px[0];
          g_matjit_px[1] = game_device_data.jitter_px[1];
+      }
+      else if (g_matjit_mode_auto)
+      {
+         // The auto mode existed only to serve the jitter; leaving it on with a stale pixel
+         // offset would freeze the picture at the last shifted matrix.
+         InterlockedExchange(&g_matjit_mode, 0);
+         g_matjit_mode_auto = false;
       }
 
       // The camera we just rendered with becomes the reprojection source next frame.
@@ -6348,15 +8628,101 @@ public:
             int sy = 1;
             int scale = 1;
             float dlss_factor = 1.0f;
-            const int got_sign = fscanf_s(sign_toggle, "%d %d %d %f", &sx, &sy, &scale, &dlss_factor);
+            int hold = 0;
+            float dlss_factor_y = 1.0f;
+            const int got_sign = fscanf_s(sign_toggle, "%d %d %d %f %d %f",
+               &sx, &sy, &scale, &dlss_factor, &hold, &dlss_factor_y);
             if (got_sign >= 1)
             {
                g_ref_sign[0] = (sx < 0) ? -1.0f : 1.0f;
                g_ref_sign[1] = (got_sign >= 2 && sy < 0) ? -1.0f : 1.0f;
-               g_jitter_scale = (got_sign >= 3 && scale > 0 && scale <= 32) ? (float)scale : 1.0f;
+               // 128, not 32: the held Halton index 3 only gives jx=0.25, so reproducing the
+               // 16 *rendered* pixel ghost test needs scale 64. Anything above 128 is clamped and
+               // reported, because a silently ignored amplitude looks exactly like a broken patch.
+               g_jitter_scale = (got_sign >= 3 && scale > 0 && scale <= 128) ? (float)scale : 1.0f;
+               if (got_sign >= 3 && (scale < 1 || scale > 128))
+                  StickyLog("[Luma] SR: jitsign scale=%d out of range, using %.0f", scale, g_jitter_scale);
                g_dlss_jitter_factor = (got_sign >= 4) ? dlss_factor : 1.0f;
+               // 43: the vertical axis needs the opposite sign (measured: 6 frame bursts at a
+               // static camera, median edge_std 2.24 vs 3.27, flat_std back to the no jitter
+               // 0.13, sharpness unchanged). Same physical offset, so this is a convention flip
+               // on the DLSS side only; the geometry patch keeps its own sign.
+               g_dlss_jitter_factor_y = (got_sign >= 6) ? dlss_factor_y : -g_dlss_jitter_factor;
+               // Fifth field: hold the sequence at one index (constant offset).
+               g_jitter_hold = (got_sign >= 5 && hold > 0 && hold < 64) ? hold : 0;
             }
             fclose(sign_toggle);
+         }
+
+         // 43: factor of the MV-side jitter correction, so the three shader variants can be
+         // compared in one session without rebuilding the .cso.
+         FILE* mv_toggle = nullptr;
+         if (fopen_s(&mv_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\mvjit.txt", "r") == 0 && mv_toggle != nullptr)
+         {
+            float factor = 1.0f;
+            if (fscanf_s(mv_toggle, "%f", &factor) == 1 && factor >= -4.0f && factor <= 4.0f)
+               g_mv_jitter_factor = factor;
+            fclose(mv_toggle);
+         }
+
+         // 44: the sticky delivery is an experiment, not the product path. 0 (default) leaves the
+         // per frame content match in charge; 1 uses the identified block as the reference matrix
+         // instead of the readback (see StickyRefreshReference); 2 delivers from the hit table
+         // (47), i.e. the sweep only runs while the table is being built. Values above 2 clamp to 2.
+         FILE* sticky_toggle = nullptr;
+         if (fopen_s(&sticky_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\jitsticky.txt", "r") == 0 && sticky_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(sticky_toggle, "%d", &value) == 1)
+               g_sticky_enable = (value >= 2) ? 2 : ((value == 1) ? 1 : 0);
+            fclose(sticky_toggle);
+         }
+
+         // 55: hard write switch. Read after jitsticky so a run can say "table on, writes off".
+         FILE* patch_off_toggle = nullptr;
+         if (fopen_s(&patch_off_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\patch_off.txt", "r") == 0 && patch_off_toggle != nullptr)
+         {
+            int value = 0;
+            // Tracks the file both ways: the A/B flips it inside one game session, and a latch
+            // that only ever set the flag left every "off" group silently still off.
+            if (fscanf_s(patch_off_toggle, "%d", &value) == 1)
+               g_patch_off = (value != 0) ? 1 : 0;
+            fclose(patch_off_toggle);
+         }
+
+         // 56: tablediag. Not a behaviour switch: it only decides whether the frame boundary prints
+         // the table delivery line. Two way, so it can be flipped inside one session.
+         FILE* tablediag_toggle = nullptr;
+         if (fopen_s(&tablediag_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\tablediag.txt", "r") == 0 && tablediag_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(tablediag_toggle, "%d", &value) == 1)
+               g_tablediag = (value != 0) ? 1 : 0;
+            fclose(tablediag_toggle);
+         }
+
+         // 56: the coverage gate's threshold, in percent of a map's decidable entries. 0 (and a
+         // missing file) disables it, so the product can A/B it inside one session like every other
+         // switch here. Written both ways on purpose - see the patch_off latch of 55.
+         FILE* minpct_toggle = nullptr;
+         if (fopen_s(&minpct_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\tabledeliver_minpct.txt", "r") == 0 && minpct_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(minpct_toggle, "%d", &value) == 1)
+               g_tabledeliver_minpct = (value > 0 && value <= 100) ? value : 0;
+            fclose(minpct_toggle);
+         }
+
+         // 44: camera motion gate. 0 = automatic (default), 1 = always jitter, 2 = never.
+         // Needed as a switch because the gate is the one thing that can make a correct build
+         // look like it does nothing (a standing camera never jitters).
+         FILE* motion_toggle = nullptr;
+         if (fopen_s(&motion_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\jitmotion.txt", "r") == 0 && motion_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(motion_toggle, "%d", &value) == 1 && value >= 0 && value <= 2)
+               g_sticky_motion_mode = value;
+            fclose(motion_toggle);
          }
 
          FILE* mat_toggle = nullptr;
@@ -6381,43 +8747,26 @@ public:
                }
                // 25 = slot/window probe, 26/27 = patch slot 1 / slot 0 only, 28 = patch at the
                // offset the window scan finds, 33-35 = the structural camera detector.
-               if (mode < 0 || mode > 44)
-                  mode = 0;
-               // 39/41 are 38 with a different shift convention; the rest of the wiring is shared.
-               // 43 is the combination the mode 42 dump called for: the block is v*M (clip x is
-               // column 0, clip w is column 3), so the offset goes into the column, and only the
-               // pass that actually draws the visible geometry is written.
-               g_ref_swap_axes = (mode == 39);
-               // 44 is 43 with "every heavy pass" instead of one index.
-               g_ref_column_shift = (mode == 41 || mode == 43 || mode == 44);
-               g_ref_only_rt = (mode == 42 || mode == 43 || mode == 44);
-               g_p42_pair_big = (mode == 44);
+               // 39/41 are 38 with a different shift convention; 43 is the combination the mode
+               // 42 dump called for (the block is v*M, so the offset goes into the column and
+               // only the visible pass is written); 44 widens 43 to every heavy pass. All of
+               // those flags live in one helper now, shared with the release reader, which used
+               // to skip them entirely and therefore could never write a correct shift.
                g_p42_idx = ((mode == 42 || mode == 43) && got >= 4 && slot_field >= 0 && slot_field < 8) ? slot_field : -1;
                // Same field, honoured by the mode 40 report as well: "40 0 0 3" selects pass 3.
                g_p42_want_idx = (got >= 4 && slot_field >= 0 && slot_field < 8) ? slot_field : -1;
-               if (mode == 39 || mode == 41 || mode == 42 || mode == 43 || mode == 44)
-                  mode = 38;
-               g_v2_require_pos = (mode == 35) ? 1 : 0;
-               // A fourth field pins the patch to one slot ("28 16 0 0"); without it mode 26/27
-               // pick their slot and everything else listens to all four.
-               // Mode 42 takes the fourth field as a pass index instead, so the bind learning must
-               // keep every vertex slot.
-               // Mode 40 uses the fourth field as a pass index too, and must keep learning every
-               // slot or the view projection (always in slot 0) never shows up in its report.
-               g_matjit_slot_filter = (mode == 40 || mode == 42 || mode == 43 || mode == 44) ? -1
+               g_matjit_mode_auto = false;
+               // A fourth field pins the patch to one slot ("28 16 0 0"). Mode 40/42/43/44/45/46
+               // use it as a pass index instead, so the bind learning must keep every slot.
+               // Keyed on the mode as written, not on the folded 38.
+               g_matjit_slot_filter = (mode == 40 || mode == 42 || mode == 43 || mode == 44 ||
+                  mode == 45 || mode == 46) ? -1
                   : (got >= 4) ? ((slot_field < 0 || slot_field >= kSlotProbeMax) ? -1 : slot_field)
                                : ((mode == 26) ? 1 : (mode == 27) ? 0 : -1);
-               InterlockedExchange(&g_matjit_mode, mode); // 3 = learn the layout, 1/2 = patch
-               // 32 is the window scan spread over every map of the frame. Mode 24-30 only look
-               // at the first map of a handle per frame, and this engine maps a pool thousands of
-               // times per frame, so the blocks written later never got patched at all - mode 15
-               // (which does patch on every map) is the one A5 measured as actually moving the
-               // picture. The scan is idempotent per value, so repeating it is safe.
-               // 34 = the new detector spread over every map of the frame: the pool is mapped
-               // thousands of times per frame and later writes overwrite an earlier patch in the
-               // same slot, which is why every "patch once per frame" mode ends at dx=+0.
-               g_patch_every_map = (mode == 15 || mode == 22 || mode == 23 || mode == 32 ||
-                  mode == 34 || mode == 35 || mode == 38);
+               // Also sets g_patch_every_map, i.e. "write on every map of the frame" for the modes
+               // that need it (the pool is mapped thousands of times and a later upload overwrites
+               // an earlier patch).
+               ApplyMatJitModeSettings(mode);
             }
             fclose(mat_toggle);
          }
@@ -6530,6 +8879,38 @@ public:
       // ReShade.ini is ready here, so load its values.
       reshade::get_config_value(runtime, NAME, "GameSetting01", cb_luma_global_settings.GameSettings.GameSetting01);
       reshade::get_config_value(runtime, NAME, "GameSetting02", cb_luma_global_settings.GameSettings.GameSetting02);
+
+      // HDR parameters (handoff 37, section 3). On first run, i.e. no [Luma HDR] section yet, seed
+      // them from whatever Luma ended up with so the picture does not change on its own; after
+      // that the ini is the only source.
+      // Nothing is written back here: a value only lands in the ini once the user moves the
+      // slider, so these stay a "not configured yet" path and the seed is re-evaluated per
+      // session instead of freezing whatever happened to be read the first time.
+      if (!reshade::get_config_value(runtime, s_hdr_config_section, "PaperWhite", s_hdr_paper_white) ||
+          s_hdr_paper_white < 1.f)
+      {
+         // Seed from the literal ScenePaperWhite in the ini, NOT from the cbuffer: at this point
+         // Luma's own load has already been through the use_os_reference_white_level branch and
+         // can report 203 while the file says 365/390 (handoff 37, section 3.2). 390 is the
+         // value calibrated for this game, so it is the fallback when the key is absent too.
+         float luma_paper_white = 0.f;
+         if (!reshade::get_config_value(runtime, "Luma", "ScenePaperWhite", luma_paper_white) ||
+             luma_paper_white < 1.f)
+            luma_paper_white = 390.f;
+         s_hdr_paper_white = luma_paper_white;
+      }
+      if (!reshade::get_config_value(runtime, s_hdr_config_section, "PeakWhite", s_hdr_peak_white) ||
+          s_hdr_peak_white < 1.f)
+         s_hdr_peak_white = 1000.f;
+      if (!reshade::get_config_value(runtime, s_hdr_config_section, "Contrast", s_hdr_contrast) ||
+          s_hdr_contrast <= 0.f)
+         s_hdr_contrast = 1.f;
+      if (!reshade::get_config_value(runtime, s_hdr_config_section, "Gamma", s_hdr_gamma) ||
+          s_hdr_gamma <= 0.f)
+         s_hdr_gamma = 1.f;
+      if (!reshade::get_config_value(runtime, s_hdr_config_section, "Tonemap", s_hdr_tonemap) ||
+          s_hdr_tonemap < 0 || s_hdr_tonemap > 4)
+         s_hdr_tonemap = 0;
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -6580,6 +8961,46 @@ public:
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          ImGui::SetTooltip("Hi! This changes Game Setting #02.");
       DrawResetButton(cb_luma_global_settings.GameSettings.GameSetting02, default_luma_global_game_settings.GameSetting02, "GameSetting02", runtime);
+
+      // ---- HDR picture (handoff 37, section 3) ----
+      // Stored by the addon in [Luma HDR] of ReShade.ini and pushed to the replacement composite
+      // shader every frame, so a drag is visible immediately and the value survives a restart.
+      // Both curve parameters are applied in the linear scene domain and the paper white scaling
+      // happens after them, which keeps the contrast pivot at the engine's 0.18 scene grey.
+      // 1.0 is an exact no-op for contrast and gamma, so the calibrated image is unchanged.
+      ImGui::Separator();
+      ImGui::Text("HDR picture");
+      if (ImGui::SliderFloat("Paper white (nit)", &s_hdr_paper_white, 80.f, 480.f, "%.0f"))
+         reshade::set_config_value(runtime, s_hdr_config_section, "PaperWhite", s_hdr_paper_white);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("Scene value 1.0 lands here in HDR mode. 203 is the SDR reference;\n"
+                           "390 is the value calibrated for this game. Ignored in SDR mode.");
+      if (ImGui::SliderFloat("Peak white (nit)", &s_hdr_peak_white, 400.f, 4000.f, "%.0f"))
+         reshade::set_config_value(runtime, s_hdr_config_section, "PeakWhite", s_hdr_peak_white);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("Recorded only: there is no highlight rolloff yet (measured peak is\n"
+                           "about 457 nit at paper white 390, far below this).");
+      if (ImGui::SliderFloat("Contrast", &s_hdr_contrast, 0.5f, 2.0f, "%.3f"))
+         reshade::set_config_value(runtime, s_hdr_config_section, "Contrast", s_hdr_contrast);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("pow(c / 0.18, contrast) * 0.18 in linear light: the formula the\n"
+                           "engine's own composite used. 1.0 = off.");
+      if (ImGui::SliderFloat("Gamma", &s_hdr_gamma, 0.5f, 2.0f, "%.3f"))
+         reshade::set_config_value(runtime, s_hdr_config_section, "Gamma", s_hdr_gamma);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("pow(c, 1 / gamma) in linear light, before the paper white scale.\n"
+                           "1.0 = off, above 1 lifts mid tones, below 1 deepens them.");
+      if (ImGui::Combo("Highlight curve", &s_hdr_tonemap, s_hdr_tonemap_names))
+         reshade::set_config_value(runtime, s_hdr_config_section, "Tonemap", s_hdr_tonemap);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("HDR only, applied after contrast / gamma and before the paper white scale.\n"
+                           "Every curve is normalised through 18%% grey, so mid tones stay put and only the\n"
+                           "range above them is bent. Peak white is the white point, i.e. how much room the\n"
+                           "curve has: with peak 1000 and paper 365 the ceiling is 2.74x SDR white.\n"
+                           "Reinhard / ACES are the calm ones, Hable and GT have a harder shoulder.");
+      ImGui::Text("  display mode %u (%s), saved under [%s]", (unsigned)cb_luma_global_settings.DisplayMode,
+         (int)cb_luma_global_settings.DisplayMode == 0 ? "SDR: paper white ignored" : "HDR",
+         s_hdr_config_section);
    }
 
    void PrintImGuiAbout() override
@@ -6641,7 +9062,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       DiagLogInt("1j first char", (int)project_name[0]);
       const char* cleared_project_name = (project_name[0] == '_') ? (project_name + 1) : project_name; // Remove the potential "_" at the beginning. This can include spaces!
 
-      uint32_t mod_version = 1; // Increase this to reset the game settings and shader binaries after making large changes to your mod
+      uint32_t mod_version = 4; // Increase this to reset the game settings and shader binaries after making large changes to your mod
       Globals::SetGlobals(cleared_project_name, "Template Luma mod", "" /*E.g. Nexus link*/, mod_version);
       DiagLog("1a setglobals ok");
 

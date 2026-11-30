@@ -14588,46 +14588,61 @@ namespace
 
                const bool mod_active = IsModActive(device_data);
                const bool has_separate_ui_paper_white = GetShaderDefineCompiledNumericalValue(UI_DRAW_TYPE_HASH) >= 1 && !use_os_reference_white_level;
+               // Some games do their own HDR mapping in the replaced final composite shader. This one
+               // does: it scales by its own paper white (persisted under [Luma HDR]) and never reads
+               // cb_luma_global_settings, so the two sliders below would only move values that
+               // nothing consumes, which reads as "broken" in the panel. They are hidden by default;
+               // "ShowSceneWhiteSliders=1" in the [Luma] section brings them back for debugging.
+               static const bool show_scene_white_sliders = []() {
+                  bool show = false;
+                  reshade::get_config_value(nullptr, NAME, "ShowSceneWhiteSliders", show);
+                  return show;
+               }();
+
                if (display_mode == DisplayModeType::HDR)
                {
                   ImGui::BeginDisabled(!mod_active);
                   // We should this even if "IsModActive()" is false
-                  if (ImGui::SliderFloat("Scene Peak White", &cb_luma_global_settings.ScenePeakWhite, 400.0, 10000.f, "%.f"))
+                  if (show_scene_white_sliders)
                   {
-                     if (cb_luma_global_settings.ScenePeakWhite == device_data.default_user_peak_white)
+                     if (ImGui::SliderFloat("Scene Peak White", &cb_luma_global_settings.ScenePeakWhite, 400.0, 10000.f, "%.f"))
                      {
-                        reshade::set_config_value(runtime, NAME, "ScenePeakWhite", 0.f); // Store it as 0 to highlight that it's default (whatever the current or next display peak white is)
+                        if (cb_luma_global_settings.ScenePeakWhite == device_data.default_user_peak_white)
+                        {
+                           reshade::set_config_value(runtime, NAME, "ScenePeakWhite", 0.f); // Store it as 0 to highlight that it's default (whatever the current or next display peak white is)
+                        }
+                        else
+                        {
+                           reshade::set_config_value(runtime, NAME, "ScenePeakWhite", cb_luma_global_settings.ScenePeakWhite);
+                        }
+                     }
+                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                     {
+                        ImGui::SetTooltip("Set this to the brightest nits value your display (TV/Monitor) can emit.\nDirectly calibrating in Windows is suggested.");
+                     }
+                     ImGui::SameLine();
+                     if (cb_luma_global_settings.ScenePeakWhite != device_data.default_user_peak_white)
+                     {
+                        ImGui::PushID("Scene Peak White");
+                        if (ImGui::SmallButton(ICON_FK_UNDO))
+                        {
+                           cb_luma_global_settings.ScenePeakWhite = device_data.default_user_peak_white;
+                           reshade::set_config_value(runtime, NAME, "ScenePeakWhite", 0.f);
+                        }
+                        ImGui::PopID();
                      }
                      else
                      {
-                        reshade::set_config_value(runtime, NAME, "ScenePeakWhite", cb_luma_global_settings.ScenePeakWhite);
+                        const auto& style = ImGui::GetStyle();
+                        ImVec2 size = ImGui::CalcTextSize(ICON_FK_UNDO);
+                        size.x += style.FramePadding.x;
+                        size.y += style.FramePadding.y;
+                        ImGui::InvisibleButton("", ImVec2(size.x, size.y));
                      }
-                  }
-                  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                  {
-                     ImGui::SetTooltip("Set this to the brightest nits value your display (TV/Monitor) can emit.\nDirectly calibrating in Windows is suggested.");
-                  }
-                  ImGui::SameLine();
-                  if (cb_luma_global_settings.ScenePeakWhite != device_data.default_user_peak_white)
-                  {
-                     ImGui::PushID("Scene Peak White");
-                     if (ImGui::SmallButton(ICON_FK_UNDO))
-                     {
-                        cb_luma_global_settings.ScenePeakWhite = device_data.default_user_peak_white;
-                        reshade::set_config_value(runtime, NAME, "ScenePeakWhite", 0.f);
-                     }
-                     ImGui::PopID();
-                  }
-                  else
-                  {
-                     const auto& style = ImGui::GetStyle();
-                     ImVec2 size = ImGui::CalcTextSize(ICON_FK_UNDO);
-                     size.x += style.FramePadding.x;
-                     size.y += style.FramePadding.y;
-                     ImGui::InvisibleButton("", ImVec2(size.x, size.y));
                   }
                   ImGui::EndDisabled();
-                  DrawScenePaperWhite(has_separate_ui_paper_white && mod_active);
+                  if (show_scene_white_sliders)
+                     DrawScenePaperWhite(has_separate_ui_paper_white && mod_active);
                   constexpr bool supports_custom_ui_paper_white_scaling = true; // Currently all "post_process_space_define_index" modes support it (modify the tooltip otherwise)
                   if (has_separate_ui_paper_white)
                   {
@@ -14670,7 +14685,8 @@ namespace
                }
                else if (display_mode >= DisplayModeType::SDRInHDR)
                {
-                  DrawScenePaperWhite(has_separate_ui_paper_white);
+                  if (show_scene_white_sliders)
+                     DrawScenePaperWhite(has_separate_ui_paper_white);
                   cb_luma_global_settings.UIPaperWhite = cb_luma_global_settings.ScenePaperWhite;
                   cb_luma_global_settings.ScenePeakWhite = cb_luma_global_settings.ScenePaperWhite;
                }

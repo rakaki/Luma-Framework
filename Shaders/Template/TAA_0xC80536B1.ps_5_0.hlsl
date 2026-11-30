@@ -25,6 +25,8 @@ namespace CB
         float2 OutputSize;
         float  PrevCamValid;
         float  Pad0;
+        float2 JitterPx;   // geometry jitter, render pixels, +x right / +y up (DLSS convention)
+        float2 MvSize;     // render (input) size, DLSS motion vectors are in these pixels
     };
 }
 
@@ -63,6 +65,9 @@ cbuffer EngineParams : register(b0)
 
 Texture2D<float4> tColor : register(t0);
 Texture2D<float>  tDepth : register(t1);
+// Previous frame's camera, copied from the engine's own b0 on the GPU by the addon.
+// Element 0 is DiffuseColor, 1 camera position, 2 right + tanX, 3 up + tanY, 4 front.
+Buffer<float4>    tPrevCam : register(t2);
 
 SamplerState sColor : register(s0);
 SamplerState sDepth : register(s1);
@@ -108,20 +113,45 @@ PSOut main(PSIn i)
     o.o2 = saturate(DEPTH_NEAR / max(linear_z, 1e-4));
 
     float2 mv_pixels = 0.0;
-    if (LumaData.GameData.PrevCamValid > 0.5)
+    // Pad0 = the GPU side history buffer holds a previous frame (preferred: it needs no
+    // CPU readback). PrevCamValid is the older constant buffer path, kept as a fallback.
+    const bool has_buffer_history = LumaData.GameData.Pad0 > 0.5;
+    const bool has_cb_history = LumaData.GameData.PrevCamValid > 0.5;
+    if (has_buffer_history || has_cb_history)
     {
+        float4 prev_right, prev_up, prev_front, prev_pos;
+        if (has_buffer_history)
+        {
+            prev_pos   = tPrevCam[1];
+            prev_right = tPrevCam[2];
+            prev_up    = tPrevCam[3];
+            prev_front = tPrevCam[4];
+        }
+        else
+        {
+            prev_pos   = LumaData.GameData.PrevCamPos;
+            prev_right = LumaData.GameData.PrevCamRight;
+            prev_up    = LumaData.GameData.PrevCamUp;
+            prev_front = LumaData.GameData.PrevCamFront;
+        }
+
         // Rebuild the world position exactly like the engine's own TAA shader does.
         const float2 p = i.ray * float2(CameraRight.w, CameraUp.w);
         const float3 dir = CameraFront.xyz + p.x * CameraRight.xyz + p.y * CameraUp.xyz;
         const float3 world = CameraPosition.xyz + dir * linear_z;
 
-        const float2 uv_prev = ProjectToUv(world, LumaData.GameData.PrevCamRight, LumaData.GameData.PrevCamUp,
-                                          LumaData.GameData.PrevCamFront, LumaData.GameData.PrevCamPos);
+        const float2 uv_prev = ProjectToUv(world, prev_right, prev_up, prev_front, prev_pos);
         if (uv_prev.x >= 0.0 || uv_prev.y >= 0.0)
         {
             // Pixels, +y up (DLSS convention: positive Y points towards the top of the screen).
-            mv_pixels = (i.uv - uv_prev) * LumaData.GameData.OutputSize;
+            // The scale is the render size: DLSS resamples motion vectors in input pixels.
+            mv_pixels = (i.uv - uv_prev) * LumaData.GameData.MvSize;
             mv_pixels.y = -mv_pixels.y;
+            // Both the depth this world position was rebuilt from and the previous frame's
+            // camera produce the sub-pixel jitter as if it were camera motion (a static camera
+            // with jitter J yields mv == J), so DLSS would compensate the jitter twice and
+            // smear every edge. Take it back out; DLSS gets it through InJitterOffset instead.
+            mv_pixels -= LumaData.GameData.JitterPx;
         }
     }
 
