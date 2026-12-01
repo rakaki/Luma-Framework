@@ -3548,6 +3548,14 @@ static void LogRefProbe(void)
 // more: canonicalise the block by that orientation, apply the clip space shift, write it back in
 // the storage order it had. No structural detector, which is what rejected these blocks before.
 constexpr int kRefWindow = 60;
+// 66: how close a pool block has to be to the reference before the delivery calls it "this frame's
+// view projection" (see StickyCanonDelta). 65 §5.2 asked for 1e-3; everything the same matrix can
+// drift by is below 6e-4, and the nearest thing that is not this matrix is ~1.5% away.
+constexpr float kRefMatchEps = 1e-3f;
+// 67: the same number as a runtime switch (refeps.txt, in percent, default 0.1 = 1e-3). w71 kept
+// 3 black frames per 337 with 1e-3, so the band between "the same matrix" and "clearly another
+// matrix" still needs a measurement inside one boot: 0.1 (1e-3) against 0.001 (1e-5).
+static volatile LONG g_ref_match_x1e6 = 1000;
 
 // 65: the reference matrix is written once per frame by whichever recording thread gets there
 // first and read by all of them while they build ref+shift, with no synchronisation at all. A
@@ -3627,6 +3635,10 @@ static volatile LONG g_jit_ref_pending_valid = 0;
 static volatile LONG g_jit_ref_pending_frame = -1;
 static volatile LONG g_jit_ref_refused = 0;   // candidates parked as pending
 static volatile LONG g_jit_ref_jumps = 0;     // jumps that the next frame confirmed
+// 69: the same three per frame, for the tablediag=2 line.
+static volatile LONG g_shit_ad_f = 0;         // reference adoptions this frame
+static volatile LONG g_shit_rj_f = 0;         // candidates parked this frame
+static volatile LONG g_shit_jp_f = 0;         // confirmed jumps this frame
 
 static float RefMaxDelta(const float* a, const float* b)
 {
@@ -3671,12 +3683,15 @@ static bool AdoptJitRef(const float* cand, LONG frame)
             InterlockedExchange(&g_jit_ref_pending_frame, frame);
             InterlockedExchange(&g_jit_ref_pending_valid, 1);
             InterlockedIncrement(&g_jit_ref_refused);
+            InterlockedIncrement(&g_shit_rj_f);
             return false;   // keep the live reference; the next frame decides
          }
          InterlockedIncrement(&g_jit_ref_jumps);
+         InterlockedIncrement(&g_shit_jp_f);
       }
       InterlockedExchange(&g_jit_ref_pending_valid, 0);
    }
+   InterlockedIncrement(&g_shit_ad_f);
    memcpy(&g_taa_cb[kRefWindow], cand, 64);
    PublishJitRef(cand);
    if (g_taa_cb_len < kRefWindow + 16)
@@ -3834,7 +3849,24 @@ static volatile LONG g_shit_seen[kShitSeenWords];      // entries covered in the
 static volatile LONG g_tablediag = 0;                  // tablediag.txt, 1 = one line every 30 frames
 static volatile LONG g_shit_frame_cov = 0;             // entries covered since the last boundary
 static volatile LONG g_shit_frame_miss = 0;            // of those, content misses
+// 68: 67 §5.2 asks for the one number that closes the "half a copy set" story: of the entries this
+// frame covered, how many were actually written. cov counts covers with multiplicity (a block
+// covered by twenty maps counts twenty times) and wr counts the stores, so the ratio is "what share
+// of the covers got a write" - 100% healthy, and a frame that writes half its copies shows here
+// before it shows in a screenshot.
+static volatile LONG g_shit_frame_wr = 0;              // stores done by the table this frame
 static volatile LONG g_shit_wrote[kShitSeenWords];     // entries this frame's delivery wrote
+// 72: tablediag=2 only, all reset with g_shit_wrote at the frame boundary. shifted / other: the
+// entry was covered by the delivery and found already carrying this frame's shift (SHIFTED) /
+// refused as OTHER, at least once in the frame. first_cls: the class of the frame's FIRST delivery
+// cover of the entry (1 = written, 2 = SHIFTED, 3 = OTHER); g_shit_first is the "already recorded"
+// bit whose test-and-set is the interlocked OR, so exactly one recording thread records the class.
+// pre_cov: delivery covers (with multiplicity) that happened before the frame's reference was adopted.
+static volatile LONG g_shit_shifted[kShitSeenWords];
+static volatile LONG g_shit_other[kShitSeenWords];
+static volatile LONG g_shit_first[kShitSeenWords];
+static unsigned char g_shit_first_cls[kStickyTableMax];
+static volatile LONG g_shit_pre_cov = 0;
 // The table's own pass mix, computed once at commit: the three rt values that carry most of its
 // entries, so the per-frame "wrts" buckets have names to print. Written by the boundary thread only.
 static uint64_t g_shit_rt[3] = {};
@@ -3847,6 +3879,97 @@ static LONG     g_shit_rt_cnt[3] = {};
 // below the fraction in tabledeliver_minpct.txt nothing of that map is written. 0 disables it.
 static volatile LONG g_tabledeliver_minpct = 0;
 static volatile LONG64 g_shit_gated = 0;               // maps the gate refused
+// 66: what the identity test actually saw, per 240 frame report. wd = distance from the reference
+// of the blocks that were written (<1e-5 / <1e-3 / <2% / above); band = blocks refused although
+// they were within the old 2% tolerance, i.e. exactly the writes the loose gate used to perform.
+// A black frame whose band is non-zero says the 2% gate was the channel; band == 0 with black
+// frames still present says the identity test is not where they come from.
+static volatile LONG g_shit_wd[4] = {};
+static volatile LONG g_shit_band = 0;
+// 67: the same two buckets over the 30 frame tablediag window, so a dark frame can be paired with
+// the kind of write that happened in its own window instead of a 240 frame average.
+static volatile LONG g_shit_dw[2] = {};
+// 68: magnitude histogram of the entries the identity test refused (see the miss branch).
+static volatile LONG g_shit_dref[6] = {};
+// 67: separate the two writers. The ref38 sweep writes on every map it scores as the reference, it
+// is not limited to the scan window, and until now it shared the blame with the table for every
+// artifact. sweepoff.txt = 1 leaves the sweep reading and recording but never storing;
+// deliveroff.txt = 1 does the same for the table delivery. One boot can then attribute a black
+// frame to one of the two instead of the pair.
+static volatile LONG g_sweep_off = 0;
+static volatile LONG g_deliver_off = 0;
+// 68: sweepsole.txt. The sweep walks every bind the frame recorded (the publishing build refreshes
+// that list on every draw through LearnExactCbBindingSlots), so its write set is complete by
+// construction; the table's is not - 67 §0.5 measured that half a copy set is worse than none, and
+// w76/w77 showed the three "fill the holes" variants all end up below the baseline. 1 = the sweep
+// is the only writer: the delivery is suppressed and the sweep is allowed to run outside the scan
+// window. Same 1e-3 identity as the delivery (refeps.txt), and it costs the frame rate of the full
+// per map match (~8 fps, 46 §3), so this is a diagnostic, not a product configuration.
+static volatile LONG g_sweep_sole = 0;
+// 68: sweeptight.txt. The sweep still uses 67's 2e-3 gate whenever it is not the only writer,
+// i.e. exactly during the rescan windows - and those are the windows the table dies in. w82
+// measured it: with the table healthy (static) coverage is 100%, under yaw the table covers
+// nothing (cov=0, w=0), every window ends in a rebuild, and the sweep is the only thing writing -
+// with the gate 67 §0.1 proved paints the black geometry (`band=5.7M`). 1 = the sweep uses the
+// same 1e-3 identity as the delivery.
+static volatile LONG g_sweep_tight = 0;
+// 69: scanwin.txt. 68 §3.1 read "every yaw window has cov=0" as "the table is inside the scan
+// window most of the time". The log says the window closes after ~4 frames and reopens at the
+// 240 frame tick, so the share is small - but that is still an inference until the yaw section
+// is measured with the table delivering there too. 1 = while the window is open the table keeps
+// refreshing its reference and delivering, and the sweep only learns (it records hits but never
+// stores), so the table stays the only writer (57: two writers in one frame was the 40% black).
+static volatile LONG g_scan_win = 0;
+// 69: refskip.txt. StickyTableRefreshRef takes the first two entries of a map that agree. An
+// entry the delivery already shifted holds ref+shift, and two of those agree perfectly - which
+// makes them a candidate for the next frame's reference. 1 = a candidate that carries this
+// frame's shift is skipped and counted. Diagnostic: whether the reference ever comes from our
+// own store.
+static volatile LONG g_ref_skip = 0;
+// 69: per-frame counters for the tablediag=2 line.
+static volatile LONG g_shit_ref_from_shift = 0;   // refresh candidates that carried ref+shift
+static volatile LONG g_shit_sweep_wr = 0;         // stores by the ref38 sweep this frame
+static volatile LONG g_shit_sf_f = 0;            // refprev corrections this frame
+static volatile LONG g_shit_miss_near_f = 0;      // refused covers within 2% of the reference
+static volatile LONG g_shit_latch_cov = -1;       // covers seen before the reference latched
+// 67: rtmask.txt. 0 = write every entry (product), 1/2/3 = only entries whose rt0 is the table's
+// rank 1/2/3 pass, 4 = only entries of none of the three. The two writers are now separate and the
+// identity test is exact, yet the artifact survived both, so the remaining question is *which
+// pass* the block being patched belongs to: the same matrix copied for two passes, one of which
+// must not receive the jitter.
+static volatile LONG g_rt_mask = 0;
+static volatile LONG g_shit_rt_skip = 0;    // writes refused by rtmask
+// 73: tabgate.txt, an experiment switch for the black frame study (w95_run.py steps it inside one
+// boot). 0 (and a missing / unreadable file) is the product behaviour: every cover of the delivery
+// reaches the identity tests, and nothing below is touched (zero overhead). 1 = only "core" entries
+// are written: an entry is allowed when, over the last kGateCovMin frames in which the delivery
+// covered it, its block held the reference in at least kGateRateMin of them (decided per entry on
+// the frame boundary by StickyGateTick; a refused entry gets the same identity test but nothing is
+// stored, so its rate keeps being measured). 2 = a frame whose reference is bit identical to the
+// previous frame's (camera not moved) writes nothing. A refused cover counts as covered (seen,
+// last_cov_frame, pre) and nothing else: no miss / already / window counter, so it cannot feed a
+// rebuild trigger. tdf line: gs = covers refused in the frame, ok = entries currently allowed.
+static volatile LONG g_tab_gate = 2;
+static volatile LONG g_gate_ok[kShitSeenWords];     // bit i = entry i may be written (set on the boundary)
+static volatile LONG g_gate_fc[kShitSeenWords];     // bit i = entry i covered this frame (gate or not)
+static volatile LONG g_gate_fw[kShitSeenWords];     // bit i = entry i holds the reference this frame
+static volatile LONG g_gate_cov[kStickyTableMax];    // frames covered since the entry's last verdict
+static volatile LONG g_gate_wrt[kStickyTableMax];    // ... of which the block held the reference
+static volatile LONG g_gate_skipped = 0;            // covers refused this frame (tdf gs=)
+static volatile LONG g_gate_ok_cnt = 0;             // allowed entries after the last StickyGateTick (tdf ok=)
+static volatile LONG g_gate_tg = -1;                // table generation the counters belong to
+static volatile LONG g_gate_rf_valid = 0;            // mode 2: a previous reference is on hand
+static float g_gate_rf[2] = {};                     // mode 2: previous reference, elements 1 and 3
+#define kGateCovMin 40
+#define kGateRateMin 0.8f
+// 67: tableunion.txt. 1 = a rebuild merges the outgoing table instead of replacing it, so the set of
+// addresses written cannot shrink from one table generation to the next (see StickyTableCommit).
+static volatile LONG g_table_union = 0;
+// 67: sweepmap.txt. 1 = let the ref38 sweep run on every map of the frame instead of only the first
+// one. The table delivers every map, so a copy the table does not know about is only ever patched
+// by the sweep's first map and then left alone for the rest of the frame - w75 measured what an
+// incomplete set costs (16~24% black frames against 0~1% when every entry is written).
+static volatile LONG g_force_sweep_map = 0;
 
 static StickyTable* StickyTableLive(void);
 static void StickyTableAdd(uint64_t handle, uint64_t offset, uint64_t rt0, int transposed, LONG frame);
@@ -4317,6 +4440,9 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
    if (g_taa_cb_len < kRefWindow + 16)
       return 0;
 
+   // 69: with scanwin.txt the sweep only learns inside the scan window (see g_scan_win).
+   const bool sweep_store = (g_sweep_off == 0) && !(g_scan_win != 0 && g_sticky_identify != 0);
+
    float ref[16];
    SnapshotJitRef(ref);   // 65: one consistent generation for the whole map
    uint8_t* bytes = (uint8_t*)base;
@@ -4347,7 +4473,10 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
          const bool is_flipped = (flipped < direct);
          const float good = is_flipped ? flipped : direct;
          const float bad = is_flipped ? direct : flipped;
-         const bool gate_ok = !(good > 0.002f || bad < 0.02f || bad < good * 100.0f);
+         // 68: as the only writer the sweep has to hold the same identity the delivery does
+         // (1e-3, refeps.txt), otherwise it re-opens the 0.1%~2% channel 67 closed.
+         const float sweep_eps = (g_sweep_sole != 0 || g_sweep_tight != 0) ? ((float)g_ref_match_x1e6 * 1e-6f) : 0.002f;
+         const bool gate_ok = !(good > sweep_eps || bad < 0.02f || bad < good * 100.0f);
          // 57: sampled before the pass filter so the failure line can tell "the filter dropped it"
          // apart from "no block was anywhere near the reference".
          if (g_sticky_identify != 0)
@@ -4415,7 +4544,11 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
             break;
          float pristine[16];
          memcpy(pristine, m, 64);
-         PatchRefBlock(ref, m, is_flipped, dx, dy);
+         // 67: sweepoff.txt - score, record and commit as usual, but store nothing. The sweep is a
+         // full delivery path of its own (it runs on every map, not only in the scan window), so a
+         // black frame has to be attributable to exactly one of the two writers.
+         if (sweep_store)
+            PatchRefBlock(ref, m, is_flipped, dx, dy);
          // Identification window: remember where this pass keeps its view projection, so the
          // steady state can skip the per draw sweep and the camera readback entirely.
          if (g_sticky_identify != 0)
@@ -4430,8 +4563,12 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
          }
          memcpy(bind.value, m, 64);
          bind.state = 1;
-         ++written;
-         ++g_ref38_written;
+        if (sweep_store)
+        {
+            ++written;
+            ++g_ref38_written;
+            InterlockedIncrement(&g_shit_sweep_wr);
+        }
          if (DiagBindLogWanted())
             DiagLogF("MATJIT ref38 slot=%d first=%u k=%u off=%llu score=%.6f transposed=%d rt=%llX",
                bind.slot, bind.first, k, (unsigned long long)(off + (uint64_t)k * 16ull),
@@ -4496,18 +4633,37 @@ static int StickyLowerBound(const StickyTable* t, LONG n, uint64_t handle)
 
 // The table stores the pool's orientation, the reference window is canonical. Comparing in both
 // orientations afterwards is what lets one entry serve whichever alias reports it.
-static bool StickyCanonLooksLikeRef(const float* ref, const float* m, bool transposed)
+//
+// 66 / 65 §5.2: the tolerance is the identity test's whole discriminating power, so it is not a
+// "close enough" number any more. The old 2% accepted any block whose canonical form sat within 2%
+// of the reference, and two different draws of the same scene routinely differ by ~1.5% (a cascade
+// projection, a slightly different fov, the previous frame's camera while it is turning 5~20% a
+// frame). When a recycled table entry pointed at one of those, the gate answered "this is the
+// reference", PatchRefBlock replaced that pass's matrix with ours, and the geometry it draws came
+// out as the hard edged black shape of 63/64/66. 1e-3 still swallows everything the same matrix
+// can differ by - ~1e-7 between two uploads of one VP, and up to 6e-4 between two consecutive
+// jitter offsets - while nothing else in the pool lives in that band.
+static float StickyCanonDelta(const float* ref, const float* m, bool transposed)
 {
+   float worst = 0.0f;
    for (int r = 0; r < 4; ++r)
       for (int c = 0; c < 4; ++c)
       {
          const float have = transposed ? m[c * 4 + r] : m[r * 4 + c];
          const float want = ref[r * 4 + c];
          const float scale = (fabsf(want) > 1.0f) ? fabsf(want) : 1.0f;
-         if (fabsf(have - want) > 0.02f * scale)
-            return false;
+         const float d = fabsf(have - want) / scale;
+         if (d > worst)
+            worst = d;
       }
-   return true;
+   return worst;
+}
+
+// Only the all-or-nothing pre-gate still asks the loose question ("could this be decided at all");
+// the delivery decision below uses StickyCanonDelta against kRefMatchEps.
+static bool StickyCanonLooksLikeRef(const float* ref, const float* m, bool transposed)
+{
+   return StickyCanonDelta(ref, m, transposed) <= 0.02f;
 }
 
 // Sorts the scan, drops the duplicates, publishes into the next round-robin buffer.
@@ -4543,6 +4699,27 @@ static LONG StickyTableCommit(LONG frame)
    {
       // 57: same as above - keep the previous table published.
       return 0;
+   }
+   // 67: coverage consistency (tableunion.txt). w75 showed what an incomplete set costs: restricting
+   // the delivery to one rt0 rank left half of the copies of the same view projection unshifted and
+   // produced 16~24% black frames against 0~1% when every entry was written. Keeping only the newest
+   // scan frame (52) means a rebuild can come back with fewer entries than the table it replaces, and
+   // every copy that loses its entry then stays unpatched while its siblings are shifted. Merging the
+   // outgoing table back in makes the coverage monotone; an entry whose bytes no longer hold the
+   // reference fails the delivery's identity test and costs one comparison.
+   if (g_table_union != 0)
+   {
+      StickyTable* prev = StickyTableLive();
+      if (prev != nullptr && prev->n > 0)
+      {
+         const LONG room = kStickyTableMax - n;
+         LONG take = prev->n;
+         if (take > room)
+            take = room;
+         for (LONG i = 0; i < take; ++i)
+            e[n + i] = prev->e[i];
+         n += take;
+      }
    }
    // Shell sort: no allocator and no <algorithm> dependency, and 4096 entries cost a few ms once
    // per rebuild, on a frame that is already running the expensive sweep.
@@ -4615,6 +4792,22 @@ static LONG StickyTableCommit(LONG frame)
    InterlockedExchangePointer((PVOID volatile*)&g_shit_pub, (PVOID)dst);
    g_shit_buf_next = (g_shit_buf_next + 1) % kStickyTableBuffers;
    InterlockedExchange(&g_shit_pub_frame, frame);
+   // 72: tablediag=2 only, one line per entry of the published table (runs once per rebuild, on the
+   // frame boundary thread): k = table index the tdf bitmaps use, h = pool handle (low 32 bits),
+   // off = byte offset in that pool, rt0 = render target the bind drew into when the sweep recorded
+   // it, tr = orientation the sweep voted for, sf = frame the sweep last wrote these bytes.
+   if (g_tablediag == 2)
+   {
+      for (LONG i = 0; i < out; ++i)
+      {
+         char ent_line[256];
+         sprintf_s(ent_line, "[Luma] SR: ent tg=%ld k=%ld h=%08llX off=%llu rt0=%08llX tr=%ld sf=%ld",
+            (long)frame, (long)i, (unsigned long long)(e[i].handle & 0xFFFFFFFFull),
+            (unsigned long long)e[i].offset, (unsigned long long)(e[i].rt0 & 0xFFFFFFFFull),
+            (long)e[i].transposed, (long)e[i].frame);
+         reshade::log::message(reshade::log::level::info, ent_line);
+      }
+   }
    InterlockedExchange(&g_shit_last_cov_frame, frame);
    // A new table starts a new window: the ratio the rebuild trigger reads must describe this table
    // and nothing before it.
@@ -4626,6 +4819,8 @@ static LONG StickyTableCommit(LONG frame)
       InterlockedExchange(&g_shit_seen[i], 0);
    return out;
 }
+
+static bool StickyShiftCached(const float* m, LONG frame, float dx, float dy);
 
 // The frame's unjittered view projection, taken from the first table block this frame's maps still
 // hold unmodified - the same job StickyRefreshReference does for the four slot path, without
@@ -4673,6 +4868,16 @@ static void StickyTableRefreshRef(uint8_t* base, uint64_t region_offset, uint64_
          }
       if (!uploaded)
          continue;   // nothing uploaded in this slot yet; a later map of this frame will have it
+      // 69: our own store of this frame is not an upload (see g_ref_skip).
+      {
+         float rdx = 0.0f, rdy = 0.0f;
+         if (ComputeMatJitDelta(&rdx, &rdy) && StickyShiftCached(m, frame, rdx, rdy))
+         {
+            InterlockedIncrement(&g_shit_ref_from_shift);
+            if (g_ref_skip != 0)
+               continue;
+         }
+      }
       float can[16];
       for (int r = 0; r < 4; ++r)
          for (int c = 0; c < 4; ++c)
@@ -4699,6 +4904,7 @@ static void StickyTableRefreshRef(uint8_t* base, uint64_t region_offset, uint64_
       // this frame (or the next frame) can still supply a candidate.
       if (!AdoptJitRef(cand, frame))
          continue;
+      InterlockedExchange(&g_shit_latch_cov, (LONG)g_shit_frame_cov);
       InterlockedExchange(&g_sticky_ref_frame, frame);
       return;
    }
@@ -4747,14 +4953,180 @@ static bool StickyShiftCached(const float* m, LONG frame, float dx, float dy)
    return false;
 }
 
+// 67: rtmask predicate. 0 = everything allowed (product). Ranks come from StickyTableCommit, which
+// keeps the three rt0 values that carry most of the table, so 1/2/3 select one pass's copies and 4
+// selects the long tail. g_rt_mask is read once per entry on purpose: the switch may flip mid frame.
+static bool StickyRtAllowed(uint64_t rt0)
+{
+   const LONG m = g_rt_mask;
+   if (m == 0)
+      return true;
+   bool ranked = false;
+   for (int r = 0; r < 3; ++r)
+      if (g_shit_rt_cnt[r] != 0 && rt0 == g_shit_rt[r])
+      {
+         if (m == (r + 1))
+            return true;
+         ranked = true;
+      }
+   return (m == 4) ? !ranked : false;
+}
+
+// 72: tablediag=2 bookkeeping for one delivery cover of entry i. Sets the "seen at least once" bit
+// in bm (shifted / other) and, on the frame's first cover of the entry, the class. cls: 1 W, 2 S, 3 O.
+static inline void StickyDiagCover(LONG i, unsigned char cls, volatile LONG* bm)
+{
+   if (i >= kStickyTableMax)
+      return;
+   const LONG bit = (LONG)(1u << (i & 31));
+   if (bm != nullptr)
+      InterlockedOr(&bm[i >> 5], bit);
+   if ((InterlockedOr(&g_shit_first[i >> 5], bit) & bit) == 0)
+      g_shit_first_cls[i] = cls;
+}
+
 // Steady state: one binary search finds this pool's blocks inside the map, and each of them gets
 // the shift the sweep would have given it. No bind is inspected and nothing is scored against the
 // whole pool. The two checks are the safety net for a table that is one rebuild behind: bytes that
 // are not this frame's view projection (a recycled pool, a torn table entry) are never written.
+// 68: refprev.txt = 1 lets the delivery accept a block that holds the *previous* frame's reference
+// and rewrite it to this frame's (see the stale_fix branch below). 0 restores the exact 67 gate.
+static volatile LONG g_ref_prev_ok = 0;
+static volatile LONG g_shit_stale_fix = 0;   // blocks corrected from ref(frame-1) to ref(frame)
+// 68: structid.txt. Identity by shape + camera position instead of by value, with the shift applied
+// to the block's own matrix. The reference is published by the TAA readback, i.e. at the end of a
+// frame, so every block the engine uploads earlier in the frame holds a *newer* view projection and
+// the 1e-3 value test refuses it - 68 measured 43-90% of covers refused under yaw and a write/covers
+// ratio of 0.2%, which is the split copy set of 67 §0.5. Here the block only has to be an affine
+// camera matrix whose translation matches the reference's (the camera does not teleport within a
+// frame), and what gets written is block+shift, never ref+shift, so a stale reference cannot drag
+// the geometry back a frame.
+static volatile LONG g_struct_id = 0;
+static volatile LONG g_shit_struct_wr = 0;   // writes through the structural path
+static volatile LONG g_shit_struct_rej = 0;  // entries the structural test refused
+#define kStickyBaseSlots kStickyTableMax
+static float g_shit_base[kStickyBaseSlots][16];       // the block's unjittered value, per entry
+static volatile LONG g_shit_base_frame[kStickyBaseSlots];
+
+// Canonical column 3 is the translation for the v*M layout this game uses (see BuildShiftedRef).
+static float StickyCanonCol3(const float* m, bool transposed, int row)
+{
+   return transposed ? m[12 + row] : m[row * 4 + 3];
+}
+
+static bool StickyStructLooksLikeRef(const float* m, const float* ref, bool transposed_in,
+   bool* transposed_out)
+{
+   bool tr = transposed_in;
+   if (!IsAffineCameraV2(m, &tr))
+      return false;
+   for (int r = 0; r < 3; ++r)
+   {
+      const float a = StickyCanonCol3(m, tr, r);
+      const float b = ref[r * 4 + 3];
+      const float scale = (fabsf(b) > 1.0f) ? fabsf(b) : 1.0f;
+      if (fabsf(a - b) > 0.10f * scale)
+         return false;
+   }
+   if (transposed_out != nullptr)
+      *transposed_out = tr;
+   return true;
+}
+
+
+// One frame old copy of the published reference. Frame boundary writes g_jit_prev_ref, the
+// recording threads read it, so each thread keeps its own copy for the whole frame: a tear inside
+// a 64 byte memcpy can only make the comparison stricter (it fails), never looser.
+static bool StickyPrevRef(float* out, LONG frame)
+{
+   if (g_ref_prev_ok == 0 || g_jit_prev_valid == 0)
+      return false;
+   static thread_local float s_prev[16];
+   static thread_local LONG  s_prev_frame = -1;
+   if (s_prev_frame != frame)
+   {
+      memcpy(s_prev, g_jit_prev_ref, 64);
+      s_prev_frame = frame;
+   }
+   memcpy(out, s_prev, 64);
+   return true;
+}
+
+// 70: tabrestore.txt. Diagnostic for the A/B ring residual hypothesis: remember the engine bytes
+// before every table store, then restore them at the frame boundary through a fresh native map.
+// The ledger is indexed by the immutable published-table slot; a global diagnostic lock makes the
+// first capture and the following store atomic across recording threads. Default 0 is the old path.
+static volatile LONG g_table_restore = 0;
+static volatile LONG g_shit_restore_lock = 0;
+static volatile LONG g_shit_restore_pending = 0;
+static volatile LONG g_shit_restore_cap = 0;
+static volatile LONG g_shit_restore_rewr = 0;
+static volatile LONG g_shit_restore_refresh = 0;
+static volatile LONG g_shit_restore_mapok = 0;
+static volatile LONG g_shit_restore_mapfail = 0;
+static volatile LONG g_shit_restore_done = 0;
+static volatile LONG g_shit_restore_changed = 0;
+struct StickyRestoreSlot
+{
+   uint64_t handle = 0;
+   uint64_t offset = 0;
+   LONG frame = -1;
+   ID3D11Buffer* held = nullptr;   // the pool can be destroyed before OnPresent without this
+   float before[16];
+   float after[16];
+};
+static StickyRestoreSlot g_shit_restore[kStickyTableMax];
+
+static void StickyPatchTracked(const float* ref, float* m, bool transposed, float dx, float dy,
+   LONG frame, LONG slot, uint64_t handle, uint64_t offset)
+{
+   const bool track = (g_table_restore != 0 && g_shit_scanning == 0 && g_sticky_identify == 0 &&
+      g_sweep_sole == 0 && slot >= 0 && slot < kStickyTableMax);
+   if (!track)
+   {
+      PatchRefBlock(ref, m, transposed, dx, dy);
+      return;
+   }
+   while (InterlockedCompareExchange(&g_shit_restore_lock, 1, 0) != 0)
+      YieldProcessor();
+   StickyRestoreSlot& r = g_shit_restore[slot];
+   if (r.frame != frame || r.handle != handle || r.offset != offset || r.held == nullptr)
+   {
+      if (r.held != nullptr)
+         r.held->Release();
+      r.handle = handle;
+      r.offset = offset;
+      r.frame = frame;
+      r.held = reinterpret_cast<ID3D11Buffer*>(handle);
+      r.held->AddRef();
+      memcpy(r.before, m, 64);
+      InterlockedIncrement(&g_shit_restore_pending);
+      InterlockedIncrement(&g_shit_restore_cap);
+   }
+   else
+   {
+      InterlockedIncrement(&g_shit_restore_rewr);
+      // A later engine upload inside this frame is the value that must survive the restore.
+      if (memcmp(m, r.after, 64) != 0)
+      {
+         memcpy(r.before, m, 64);
+         InterlockedIncrement(&g_shit_restore_refresh);
+      }
+   }
+   PatchRefBlock(ref, m, transposed, dx, dy);
+   memcpy(r.after, m, 64);
+   MemoryBarrier();
+   InterlockedExchange(&g_shit_restore_lock, 0);
+}
+
 static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t region_size,
    uint64_t handle, LONG frame, float dx, float dy)
 {
    if (g_patch_off != 0)   // 55: see g_patch_off
+      return 0;
+   if (g_deliver_off != 0)   // 67: attribution switch, see g_deliver_off
+      return 0;
+   if (g_sweep_sole != 0)    // 68: the sweep owns every write, see g_sweep_sole
       return 0;
    if ((dx == 0.0f && dy == 0.0f) || g_taa_cb_len < kRefWindow + 16 ||
       base == nullptr || region_size == 0)
@@ -4817,6 +5189,38 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
       InterlockedExchange(&g_shit_last_cov_frame, frame);
       if (i < kStickyTableMax)
          InterlockedOr(&g_shit_seen[i >> 5], (LONG)(1u << (i & 31)));
+      if (g_tablediag == 2 && g_sticky_ref_frame != frame)   // 72: cover before this frame's reference was adopted
+         InterlockedIncrement(&g_shit_pre_cov);
+      // 73: tabgate experiment (see g_tab_gate). Everything above still happens for a refused cover
+      // (counted as covered), everything below does not, so no counter the rebuild triggers read
+      // moves. Mode 1 keeps rating a refused entry: on its first cover of the frame the block gets
+      // the delivery's exact identity test and only sets a bit, nothing is stored.
+      if (g_tab_gate != 0 && i < kStickyTableMax)
+      {
+         const LONG gbit = (LONG)(1u << (i & 31));
+         if (!(InterlockedOr(&g_gate_ok[i >> 5], 0) & gbit))
+         {
+            InterlockedIncrement(&g_gate_skipped);
+            if (g_tab_gate == 1 && !(InterlockedOr(&g_gate_fc[i >> 5], gbit) & gbit))
+            {
+               const float* gm = (const float*)(base + (h.offset - region_offset));
+               bool gheld = StickyShiftCached(gm, frame, dx, dy);
+               if (!gheld)
+               {
+                  const float geps = (float)g_ref_match_x1e6 * 1e-6f;
+                  const float gd1 = StickyCanonDelta(ref, gm, (h.transposed != 0));
+                  const float gd2 = StickyCanonDelta(ref, gm, (h.transposed == 0));
+                  gheld = (gd1 <= geps || gd2 <= geps);
+               }
+               if (gheld)
+                  InterlockedOr(&g_gate_fw[i >> 5], gbit);
+            }
+            else
+               InterlockedOr(&g_gate_fc[i >> 5], gbit);
+            continue;
+         }
+         InterlockedOr(&g_gate_fc[i >> 5], gbit);
+      }
       float* m = (float*)(base + (h.offset - region_offset));
       bool transposed = (h.transposed != 0);
       // The same 64 bytes are covered by several entries (the pool holds one copy per draw) and by
@@ -4827,29 +5231,160 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
       if (StickyShiftCached(m, frame, dx, dy))
       {
          InterlockedIncrement64(&g_shit_already);
+         if (g_tablediag == 2)
+            StickyDiagCover(i, 2, g_shit_shifted);
          continue;
       }
-      if (!StickyCanonLooksLikeRef(ref, m, transposed))
+      // 68: structural delivery (structid.txt, see g_struct_id). The value written is the block's
+      // own matrix plus the shift, kept idempotent by remembering the unjittered bytes per entry:
+      // two maps of one frame, or two recording threads, then produce the same 64 bytes.
+      if (g_struct_id != 0)
       {
-         // The orientation the sweep voted for is not necessarily the one this alias reports.
-         if (StickyCanonLooksLikeRef(ref, m, !transposed))
-            transposed = !transposed;
+         bool tr = false;
+         if (!StickyStructLooksLikeRef(m, ref, transposed, &tr))
+         {
+            InterlockedIncrement(&g_shit_struct_rej);
+            InterlockedIncrement(&g_sticky_miss_content);
+            InterlockedIncrement64(&g_shit_miss);
+            InterlockedIncrement(&g_shit_win_miss);
+            InterlockedIncrement(&g_shit_frame_miss);
+            if (g_tablediag == 2)
+               StickyDiagCover(i, 3, g_shit_other);
+            continue;
+         }
+         float base[16];
+         if (i < kStickyBaseSlots && g_shit_base_frame[i] == frame)
+         {
+            memcpy(base, g_shit_base[i], 64);
+            float sh[16];
+            BuildShiftedRef(base, sh, tr, dx, dy);
+            // Bytes that are neither the base nor base+shift came from a later upload, so they are
+            // the new base. Our own store matches sh and leaves the base alone.
+            if (memcmp(m, base, 64) != 0 && memcmp(m, sh, 64) != 0)
+               memcpy(base, m, 64);
+         }
          else
          {
-            InterlockedIncrement(&g_sticky_miss_content);
-         InterlockedIncrement64(&g_shit_miss);
-         InterlockedIncrement(&g_shit_win_miss);
-         InterlockedIncrement(&g_shit_frame_miss);
-            // 55: the window is 40-46% content misses with stale=0 gone=0, so the bytes are the
-            // only evidence left. Three dumps a run (one frame in 245, counted, not per miss):
-            // the value found in the block, the reference it failed against, and ref+shift as
-            // BuildShiftedRef would write it. Read side by side, that says whether the table
-            // points at another copy of the ref, at the ref already carrying an older shift, or
-            // at some third matrix entirely. DiagLogF is a stub in Publishing-Release, so this
-            // goes to ReShade.log like the heartbeats.
-            static LONG s_miss_dump = 0;
-            if (frame % 245 == 0 && InterlockedIncrement(&s_miss_dump) <= 3)
+            memcpy(base, m, 64);
+            if (i < kStickyBaseSlots)
             {
+               memcpy(g_shit_base[i], base, 64);
+               InterlockedExchange(&g_shit_base_frame[i], frame);
+            }
+         }
+         StickyPatchTracked(base, m, tr, dx, dy, frame, i, handle, h.offset);
+         ++written;
+         InterlockedIncrement(&g_shit_struct_wr);
+         InterlockedIncrement(&g_shit_frame_wr);
+         InterlockedIncrement64(&g_shit_writes);
+         InterlockedIncrement(&g_ref38_written);
+         if (i < kStickyTableMax)
+            InterlockedOr(&g_shit_wrote[i >> 5], (LONG)(1u << (i & 31)));
+         if (g_tab_gate != 0 && i < kStickyTableMax)
+            InterlockedOr(&g_gate_fw[i >> 5], (LONG)(1u << (i & 31)));   // 73: rate of mode 1
+         if (g_tablediag == 2)
+            StickyDiagCover(i, 1, nullptr);
+         continue;
+      }
+      // 66 / 65 §5.2: three state identity, in this order.
+      //   SHIFTED (the check above) - already carries this frame's shift, leave it alone
+      //   REF                        - this frame's unjittered view projection, patch it
+      //   OTHER                      - anything else, never write it
+      // 64 §5 wrote this down as "ref / ref+shift(correct orientation) / 其它", with the note that
+      // the 2% content tolerance could not tell ref from ref+shift in the first place (a 1 pixel
+      // shift is ~3e-4). The shift test above already separates them at 1e-5, so what is left is
+      // to make the REF test an identity and not a neighbourhood: anything between 1e-3 and the
+      // old 2% is a different matrix, and writing our shift into it is what painted the black
+      // geometry. Orientation is still taken from whichever side wins, and a winning flipped side
+      // updates the entry for this write (the sweep's vote is per alias, not per block).
+      float dref = StickyCanonDelta(ref, m, transposed);
+      // 67: rtmask - write only the entries that belong to the pass(es) the caller allows.
+      if (!StickyRtAllowed(h.rt0))
+      {
+         InterlockedIncrement(&g_shit_rt_skip);
+         continue;
+      }
+      const float ref_eps = (float)g_ref_match_x1e6 * 1e-6f;
+      bool flipped = false;
+      bool stale_fix = false;   // 68: matched ref(frame-1), see below
+      if (dref > ref_eps)
+      {
+         const float other = StickyCanonDelta(ref, m, !transposed);
+         if (other < dref)
+         {
+            dref = other;
+            flipped = true;
+         }
+      }
+      if (dref > ref_eps)
+      {
+         // 68: one frame of staleness is still our matrix. The reference moves at most once per
+         // frame and is taken from the table's own bytes, so a block uploaded before that adoption
+         // holds ref(frame-1); under the exact identity test it then fails until the engine
+         // re-uploads it - which is the w=14 e=156 window of 67 §3.3, most entries never written
+         // and one copy set split between two projections. Correcting such a block to this frame's
+         // reference closes the set without opening the gate towards foreign matrices: a block of
+         // another draw sits 5%+ from the current *and* the previous reference.
+         float prev[16];
+         if (StickyPrevRef(prev, frame))
+         {
+            float dp = StickyCanonDelta(prev, m, transposed);
+            bool flip2 = false;
+            if (dp > ref_eps)
+            {
+               const float other = StickyCanonDelta(prev, m, !transposed);
+               if (other < dp)
+               {
+                  dp = other;
+                  flip2 = true;
+               }
+            }
+            if (dp <= ref_eps)
+            {
+               stale_fix = true;
+               InterlockedIncrement(&g_shit_sf_f);
+               flipped = flip2;
+               dref = dp;   // diagnostics only from here on
+            }
+         }
+      }
+      if (dref > ref_eps)
+      {
+         InterlockedIncrement(&g_sticky_miss_content);
+      InterlockedIncrement64(&g_shit_miss);
+      InterlockedIncrement(&g_shit_win_miss);
+         InterlockedIncrement(&g_shit_frame_miss);
+         // 69: how far the refused block sat from the reference: "near" (within 2%) is the same
+         // camera a frame off or one of its sibling projections, anything further is foreign.
+         if (dref <= 0.02f)
+            InterlockedIncrement(&g_shit_miss_near_f);
+         // 66: how many of the refusals the old gate would have written. If this is 0 for a whole
+         // run, the 2% tolerance was never the channel and the artifact has another source.
+         const int wb = (dref <= 0.02f) ? 2 : 3;
+         InterlockedIncrement(&g_shit_wd[wb]);
+         // 68: the magnitude, not just "refused". 67 left two stories open - "the reference is a
+         // frame behind" (the block is our matrix, 2~20% away) and "the table points at another
+         // draw" (50%+) - and they call for opposite fixes. Six buckets, same edges as the refjump
+         // histogram so the two can be read against each other.
+         {
+            const int db = (dref <= 1e-5f) ? 0 : (dref <= 1e-3f) ? 1 : (dref <= 0.02f) ? 2
+                       : (dref <= 0.05f) ? 3 : (dref <= 0.20f) ? 4 : 5;
+            InterlockedIncrement(&g_shit_dref[db]);
+         }
+         if (wb == 2)
+            InterlockedIncrement(&g_shit_band);
+         if (g_tablediag == 2)
+            StickyDiagCover(i, 3, g_shit_other);   // 72
+         // 55: the window is 40-46% content misses with stale=0 gone=0, so the bytes are the
+         // only evidence left. Three dumps a run (one frame in 245, counted, not per miss):
+         // the value found in the block, the reference it failed against, and ref+shift as
+         // BuildShiftedRef would write it. Read side by side, that says whether the table
+         // points at another copy of the ref, at the ref already carrying an older shift, or
+         // at some third matrix entirely. DiagLogF is a stub in Publishing-Release, so this
+         // goes to ReShade.log like the heartbeats.
+         static LONG s_miss_dump = 0;
+         if (frame % 245 == 0 && InterlockedIncrement(&s_miss_dump) <= 3)
+         {
                char dump[3][300];
                sprintf_s(dump[0], "[Luma] SR: missdump act f=%ld h=%llX off=%llu tr=%d %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
                   (long)frame, (unsigned long long)handle, (unsigned long long)h.offset,
@@ -4869,20 +5404,146 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
                sprintf_s(dumps, "[Luma] SR: missdump refsh %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
                   sh[0], sh[1], sh[2], sh[3], sh[4], sh[5], sh[6], sh[7]);
                reshade::log::message(reshade::log::level::info, dumps);
-            }
-            continue;
          }
+         continue;
+      }
+      // 66: the identity test decided REF in this orientation; a flipped win means the entry's
+      // recorded orientation is stale for this alias, so correct it for this write.
+      if (flipped)
+         transposed = !transposed;
+      if (stale_fix)
+      {
+         // 68: not a tolerance write - it is the previous reference, corrected. Keep it out of
+         // the wd/dw histograms so "how far from this frame's ref" stays a clean number.
+         InterlockedIncrement(&g_shit_stale_fix);
+      }
+      else
+      {
+         InterlockedIncrement(&g_shit_wd[(dref <= 1e-5f) ? 0 : 1]);
+         InterlockedIncrement(&g_shit_dw[(dref <= 1e-5f) ? 0 : 1]);
       }
       // 56: the entries this frame really wrote, for tablediag. Set before the store so a block
       // written by a later map of the same frame is still one bit.
       if (i < kStickyTableMax)
          InterlockedOr(&g_shit_wrote[i >> 5], (LONG)(1u << (i & 31)));
-      PatchRefBlock(ref, m, transposed, dx, dy);
+      if (g_tab_gate != 0 && i < kStickyTableMax)
+         InterlockedOr(&g_gate_fw[i >> 5], (LONG)(1u << (i & 31)));   // 73: rate of mode 1
+      if (g_tablediag == 2)
+         StickyDiagCover(i, 1, nullptr);   // 72
+      StickyPatchTracked(ref, m, transposed, dx, dy, frame, i, handle, h.offset);
       ++written;
+      InterlockedIncrement(&g_shit_frame_wr);   // 68: see g_shit_frame_wr
       InterlockedIncrement64(&g_shit_writes);
       InterlockedIncrement(&g_ref38_written);   // keeps the "jit writes=" log line meaningful
    }
    return written;
+}
+
+// Runs before ++g_pass_frame_id / StickyTick, while the published table generation is unchanged.
+// Native device/context deliberately bypass ReShade's map hooks. NO_OVERWRITE is mandatory here:
+// DISCARD would replace the whole pool and turn the diagnostic into a different experiment.
+static void StickyRestoreTouched(ID3D11Device* native_device)
+{
+   if (InterlockedCompareExchange(&g_shit_restore_pending, 0, 0) == 0)
+      return;
+   while (InterlockedCompareExchange(&g_shit_restore_lock, 1, 0) != 0)
+      YieldProcessor();
+   const LONG pending = InterlockedExchange(&g_shit_restore_pending, 0);
+   const LONG frame = g_pass_frame_id;
+   com_ptr<ID3D11DeviceContext> ctx;
+   if (native_device != nullptr)
+      native_device->GetImmediateContext(&ctx);
+   if (ctx.get() == nullptr)
+   {
+      for (int i = 0; i < kStickyTableMax; ++i)
+      {
+         StickyRestoreSlot& r = g_shit_restore[i];
+         if (r.held != nullptr)
+            r.held->Release();
+         r.held = nullptr;
+         r.frame = -1;
+      }
+      InterlockedExchangeAdd(&g_shit_restore_mapfail, pending);
+      MemoryBarrier();
+      InterlockedExchange(&g_shit_restore_lock, 0);
+      return;
+   }
+
+   uint64_t run_handle = 0;
+   ID3D11Buffer* run_buf = nullptr;   // own reference keeps a mapped run alive after slot releases
+   bool run_mapped = false;
+   D3D11_BUFFER_DESC run_desc = {};
+   D3D11_MAPPED_SUBRESOURCE mapped = {};
+   for (int i = 0; i < kStickyTableMax; ++i)
+   {
+      StickyRestoreSlot& r = g_shit_restore[i];
+      if (r.held == nullptr)
+         continue;
+      if (r.frame != frame)
+      {
+         r.held->Release();
+         r.held = nullptr;
+         r.frame = -1;
+         continue;
+      }
+      if (r.handle != run_handle)
+      {
+         if (run_mapped)
+         {
+            ctx->Unmap(run_buf, 0);
+            run_buf->Release();
+            run_buf = nullptr;
+            run_mapped = false;
+         }
+         run_handle = r.handle;
+         run_desc = {};
+         r.held->GetDesc(&run_desc);
+         const bool mappable = (run_desc.Usage == D3D11_USAGE_DYNAMIC &&
+            (run_desc.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE) != 0);
+         if (mappable && SUCCEEDED(ctx->Map(r.held, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped)))
+         {
+            run_buf = r.held;
+            run_buf->AddRef();
+            run_mapped = true;
+            InterlockedIncrement(&g_shit_restore_mapok);
+         }
+         else
+         {
+            InterlockedIncrement(&g_shit_restore_mapfail);
+         }
+      }
+      if (run_mapped)
+      {
+         if (r.offset + 64ull > run_desc.ByteWidth)
+         {
+            InterlockedIncrement(&g_shit_restore_mapfail);
+         }
+         else
+         {
+            uint8_t* p = (uint8_t*)mapped.pData + r.offset;
+            if (memcmp(p, r.after, 64) == 0)
+            {
+               memcpy(p, r.before, 64);
+               InterlockedIncrement(&g_shit_restore_done);
+            }
+            else
+            {
+               // A late engine/other-writer store wins; never roll it back to our saved bytes.
+               InterlockedIncrement(&g_shit_restore_changed);
+            }
+         }
+      }
+      r.held->Release();
+      r.held = nullptr;
+      r.frame = -1;
+   }
+   if (run_mapped)
+   {
+      ctx->Unmap(run_buf, 0);
+      run_buf->Release();
+   }
+   MemoryBarrier();
+   InterlockedExchange(&g_shit_restore_lock, 0);
 }
 
 // Mode 40: mode 38 proved the pool holds blocks equal to the TAA cb's view projection (window
@@ -5641,7 +6302,10 @@ static void ProbeUnmapBufferRegion(reshade::api::device* device, reshade::api::r
             // run was tried and reverted: with the table delivering and the sweep sweeping in the
             // same frames the two disagree on which blocks are the view projection, and 40% of the
             // 0.667-rate screenshots came back with the ground collapsed to black (t2.bmp).
-            if (g_sticky_enable == 2 && g_sticky_identify == 0 && g_matjit_mode == 38)
+            // 69: scanwin.txt keeps both running inside the scan window as well; the sweep only
+            // learns there (see g_scan_win).
+            const bool scan_delivery = (g_scan_win != 0 && g_sticky_enable == 2 && g_matjit_mode == 38);
+            if (g_sticky_enable == 2 && (g_sticky_identify == 0 || scan_delivery) && g_matjit_mode == 38)
             {
                StickyTableRefreshRef((uint8_t*)bytes, region_offset, region_size, resource.handle, frame);
                float table_dx = 0.0f, table_dy = 0.0f;
@@ -5649,7 +6313,7 @@ static void ProbeUnmapBufferRegion(reshade::api::device* device, reshade::api::r
                   StickyDeliverTable((uint8_t*)bytes, region_offset, region_size,
                      resource.handle, frame, table_dx, table_dy);
             }
-            if (g_patch_every_map || (fresh && prog.written < prog.total))
+            if (g_patch_every_map || g_force_sweep_map != 0 || (fresh && prog.written < prog.total))
             {
                float dx = 0.0f, dy = 0.0f;
                if (ComputeMatJitDelta(&dx, &dy))
@@ -5694,7 +6358,9 @@ static void ProbeUnmapBufferRegion(reshade::api::device* device, reshade::api::r
                      // rescan keeps the pointer published but suppresses delivery (see the condition
                      // above), so the sweep has to run on g_shit_scanning too - otherwise a rescan
                      // over a live table neither writes nor learns (28 FAILED scan=0 in one run).
-                     if (g_sticky_enable != 2 || StickyTableLive() == nullptr || g_shit_scanning != 0)
+                     // 68: sweepsole.txt keeps the sweep running outside the scan window as the
+                     // only writer (see g_sweep_sole).
+                     if (g_sweep_sole != 0 || g_sticky_enable != 2 || StickyTableLive() == nullptr || g_shit_scanning != 0)
                         prog.written += PatchSceneCbRef38Window(bytes, region_offset, region_size,
                            resource.handle, dx, dy);
                   }
@@ -7823,6 +8489,105 @@ public:
 
    // Frame boundary half of the sticky delivery: staleness, the identification window and its
    // commit, and the "retry later" timer. Runs once per frame from OnPresent in both builds.
+   // 73: frame boundary half of the tabgate experiment (see g_tab_gate). Runs after the tdf line of
+   // the frame that just ended - gs= / ok= there describe that frame - and sets g_gate_ok for the
+   // frame that starts now. Caller guarantees StickyTableLive() != nullptr. Never on the hook path.
+   //   mode 1: per entry, g_gate_cov = frames covered / g_gate_wrt = of which the block held the
+   //           reference, since the entry's last verdict. Once cov >= kGateCovMin the entry is
+   //           allowed iff wrt/cov >= 0.8 and both counters restart; below that it keeps its bit.
+   //           A new table generation (entry k is another block then) clears counters and bits, so
+   //           nothing is written until every entry has been rated once (~40 covered frames).
+   //   mode 2: the reference (the two elements the tdf line prints as rf) is compared with the
+   //           previous boundary's; identical = camera static = no entry allowed, else all are.
+   static void StickyGateTick(void)
+   {
+      if (g_tab_gate == 0)
+      {
+         // Product mode: the delivery touches nothing. Drop the history so the next switch on
+         // starts clean, and the gs count when no per frame line consumes it.
+         InterlockedExchange(&g_gate_tg, -1);
+         InterlockedExchange(&g_gate_rf_valid, 0);
+         if (g_tablediag != 2)
+            InterlockedExchange(&g_gate_skipped, 0);
+         return;
+      }
+      StickyTable* gt = StickyTableLive();
+      const LONG gn = (gt->n < kStickyTableMax) ? gt->n : kStickyTableMax;
+      LONG okc = 0;
+      if (g_tab_gate == 1)
+      {
+         if (g_gate_tg != g_shit_pub_frame)
+         {
+            for (int s = 0; s < kShitSeenWords; ++s)
+            {
+               InterlockedExchange(&g_gate_ok[s], 0);
+               InterlockedExchange(&g_gate_fc[s], 0);
+               InterlockedExchange(&g_gate_fw[s], 0);
+            }
+            for (int k = 0; k < kStickyTableMax; ++k)
+            {
+               InterlockedExchange(&g_gate_cov[k], 0);
+               InterlockedExchange(&g_gate_wrt[k], 0);
+            }
+            InterlockedExchange(&g_gate_tg, g_shit_pub_frame);
+         }
+         for (LONG k = 0; k < gn; ++k)
+         {
+            const LONG bit = (LONG)(1u << (k & 31));
+            const bool cov = (InterlockedOr(&g_gate_fc[k >> 5], 0) & bit) != 0;
+            InterlockedAnd(&g_gate_fc[k >> 5], ~bit);
+            if (InterlockedOr(&g_gate_fw[k >> 5], 0) & bit)
+            {
+               InterlockedAnd(&g_gate_fw[k >> 5], ~bit);
+               InterlockedIncrement(&g_gate_wrt[k]);
+            }
+            if (cov)
+               InterlockedIncrement(&g_gate_cov[k]);
+            if (g_gate_cov[k] >= kGateCovMin)
+            {
+               const LONG c = InterlockedExchange(&g_gate_cov[k], 0);
+               const LONG w = InterlockedExchange(&g_gate_wrt[k], 0);
+               if (w * 5 >= c * 4)   // wrt/cov >= kGateRateMin
+                  InterlockedOr(&g_gate_ok[k >> 5], bit);
+               else
+                  InterlockedAnd(&g_gate_ok[k >> 5], ~bit);
+            }
+            if (InterlockedOr(&g_gate_ok[k >> 5], 0) & bit)
+               ++okc;
+         }
+      }
+      else if (g_tab_gate == 2)
+      {
+         float cur[16];
+         SnapshotJitRef(cur);
+         const bool same = (InterlockedCompareExchange(&g_gate_rf_valid, 0, 0) != 0) &&
+                           g_gate_rf[0] == cur[1] && g_gate_rf[1] == cur[3];
+         if (same)
+         {
+            for (int s = 0; s < kShitSeenWords; ++s)
+               InterlockedExchange(&g_gate_ok[s], 0);
+         }
+         else
+         {
+            for (int s = 0; s < kShitSeenWords; ++s)
+               InterlockedExchange(&g_gate_ok[s], (LONG)~0u);
+            okc = gn;
+         }
+         g_gate_rf[0] = cur[1];
+         g_gate_rf[1] = cur[3];
+         InterlockedExchange(&g_gate_rf_valid, 1);
+      }
+      else
+      {
+         for (int s = 0; s < kShitSeenWords; ++s)
+            InterlockedExchange(&g_gate_ok[s], (LONG)~0u);
+         okc = gn;
+      }
+      InterlockedExchange(&g_gate_ok_cnt, okc);
+      if (g_tablediag != 2)
+         InterlockedExchange(&g_gate_skipped, 0);
+   }
+
    static void StickyTick(void)
    {
       const LONG frame = g_pass_frame_id;
@@ -7910,9 +8675,8 @@ public:
             }
             InterlockedExchange(&g_shit_stale, stale);
             InterlockedExchange(&g_shit_handle_gone, gone);
-            for (int s = 0; s < kShitSeenWords; ++s)
-               InterlockedExchange(&g_shit_seen[s], 0);
-         }
+            // 70: g_shit_seen is cleared after the per frame line below, which reports it per rt bucket.
+        }
          // 56: tablediag. The one line a screenshot can be paired with: what the frame that just
          // ended delivered, and which passes the table is built from. w is the entries written (from
          // the wrote bitmap, so a block covered by twenty maps counts once), h the handles those
@@ -7921,6 +8685,21 @@ public:
          {
             const LONG fc = (LONG)InterlockedExchange(&g_shit_frame_cov, 0);
             const LONG fm = (LONG)InterlockedExchange(&g_shit_frame_miss, 0);
+            // 68: the per-frame write share (67 §5.2). fw is the worst single frame of the window
+            // and fwavg the window average, both in percent of the covers that got a store. A frame
+            // at half the average is the "half a copy set" state.
+            const LONG fwr = (LONG)InterlockedExchange(&g_shit_frame_wr, 0);
+            static LONG s_fw_min = 100;
+            static LONG s_fw_sum = 0;
+            static LONG s_fw_cov = 0;
+            if (fc >= 50)
+            {
+               const LONG pct = (LONG)((long long)fwr * 100 / fc);
+               if (pct < s_fw_min)
+                  s_fw_min = pct;
+               s_fw_sum += fwr;
+               s_fw_cov += fc;
+            }
             if (g_tablediag != 0 && (frame % 30) == 0)
             {
                const LONG64 gt = InterlockedExchange64(&g_shit_gated, 0);
@@ -7959,19 +8738,135 @@ public:
                }
                SYSTEMTIME st;
                GetLocalTime(&st);
-               char td_line[400];
-               sprintf_s(td_line, "[Luma] SR: tablediag f=%ld %02d:%02d:%02d.%03d w=%ld h=%ld e=%ld cov=%ld miss=%ld g=%lld wrts=%ld,%ld,%ld,o%ld fs=%08lX fx=%08lX rtq=%llX:%ld,%llX:%ld,%llX:%ld",
+               const LONG dw0 = InterlockedExchange(&g_shit_dw[0], 0);
+               const LONG dw1 = InterlockedExchange(&g_shit_dw[1], 0);
+               const LONG rts = InterlockedExchange(&g_shit_rt_skip, 0);
+               const LONG sfx = InterlockedExchange(&g_shit_stale_fix, 0);   // 68: refprev corrections
+               const LONG swx = InterlockedExchange(&g_shit_struct_wr, 0);   // 68: structid writes
+               const LONG srx = InterlockedExchange(&g_shit_struct_rej, 0);  // 68: structid rejects
+               LONG dr[6];
+               for (int b = 0; b < 6; ++b)
+                  dr[b] = InterlockedExchange(&g_shit_dref[b], 0);
+               char td_line[640];
+               sprintf_s(td_line, "[Luma] SR: tablediag f=%ld %02d:%02d:%02d.%03d w=%ld h=%ld e=%ld cov=%ld miss=%ld g=%lld wrts=%ld,%ld,%ld,o%ld fs=%08lX fx=%08lX rtq=%llX:%ld,%llX:%ld,%llX:%ld dw=%ld,%ld rts=%ld fwmin=%ld fwavg=%ld sf=%ld sw=%ld srej=%ld dr=%ld,%ld,%ld,%ld,%ld,%ld",
                   (long)frame, (int)st.wHour, (int)st.wMinute, (int)st.wSecond, (int)st.wMilliseconds,
                   (long)tw, (long)th, (long)tn, (long)fc, (long)fm, (long long)gt,
                   (long)wrt[0], (long)wrt[1], (long)wrt[2], (long)wrt[3],
                   (unsigned long)fsum, (unsigned long)fxor,
                   (unsigned long long)g_shit_rt[0], (long)g_shit_rt_cnt[0],
                   (unsigned long long)g_shit_rt[1], (long)g_shit_rt_cnt[1],
-                  (unsigned long long)g_shit_rt[2], (long)g_shit_rt_cnt[2]);
+                  (unsigned long long)g_shit_rt[2], (long)g_shit_rt_cnt[2],
+                  dw0, dw1, (long)rts,
+                  (long)s_fw_min, (long)((s_fw_cov > 0) ? (s_fw_sum * 100 / s_fw_cov) : 0), (long)sfx,
+                  (long)swx, (long)srx,
+                  (long)dr[0], (long)dr[1], (long)dr[2], (long)dr[3], (long)dr[4], (long)dr[5]);
                reshade::log::message(reshade::log::level::info, td_line);
+               s_fw_min = 100;
+               s_fw_sum = 0;
+               s_fw_cov = 0;
             }
+            // 69: tablediag.txt = 2, one line per frame. 68 read the 30 frame line as "the yaw
+            // table writes nothing" but cov/miss/w there are the LAST frame of the window, so
+            // the dark frames of a run could never be paired with what their own frame wrote.
+            // This one can: w is the entries written in the frame that just ended, lage the age
+            // of the reference it was written against (0 = refreshed in that frame), lcov how
+            // many covers had passed before that refresh latched, rf two elements of the
+            // reference so a frozen / jumping / drifting reference is visible frame by frame.
+            if (g_tablediag == 2)
+            {
+               StickyTable* tf = StickyTableLive();
+               LONG wp = 0;
+               for (int s = 0; s < kShitSeenWords; ++s)
+               {
+                  LONG v = g_shit_wrote[s];
+                  while (v != 0)
+                  {
+                     v &= v - 1;
+                     ++wp;
+                  }
+               }
+               float cur[16];
+               float pdx = 0.0f, pdy = 0.0f;
+               SnapshotJitRef(cur);
+               ComputeMatJitDelta(&pdx, &pdy);
+               SYSTEMTIME st;
+               GetLocalTime(&st);
+               // writes per pass rank, the same bucketing the 30 frame line uses. 70: also the
+               // entries and the covered (seen) entries per rank, so a half written copy set can be
+               // told apart from a copy set the frame never reached: en = entries, sn = covered, wrts = written.
+               LONG wrt[4] = {0, 0, 0, 0};
+               LONG ent[4] = {0, 0, 0, 0};
+               LONG sn[4] = {0, 0, 0, 0};
+               if (tf != nullptr)
+               {
+                  for (LONG k = 0; k < tf->n; ++k)
+                  {
+                     int bucket = 3;
+                     for (int r = 0; r < 3; ++r)
+                        if (g_shit_rt_cnt[r] != 0 && tf->e[k].rt0 == g_shit_rt[r])
+                           bucket = r;
+                     ++ent[bucket];
+                     if (g_shit_seen[k >> 5] & (LONG)(1u << (k & 31)))
+                        ++sn[bucket];
+                     if (g_shit_wrote[k >> 5] & (LONG)(1u << (k & 31)))
+                        ++wrt[bucket];
+                  }
+               }
+               // 71: per entry bitmap of the frame that just ended (bit k = table entry k written),
+               // read before the clear below; tg = the frame the table was published on.
+               char bm_hex[kShitSeenWords * 8 + 1];
+               for (int s = 0; s < kShitSeenWords; ++s)
+                  sprintf_s(bm_hex + s * 8, 9, "%08lX", (unsigned long)g_shit_wrote[s]);
+               // 72: sm = SHIFTED bitmap, om = OTHER refused bitmap (same layout as bm), fs = one hex
+               // digit per entry k < e: 0 not covered by the delivery, 1 written, 2 SHIFTED, 3 OTHER
+               // (class of the frame's first cover of that entry). Read before the clear below.
+               static const char* kDiagCls = "0123";
+               char sm_hex[kShitSeenWords * 8 + 1];
+               char om_hex[kShitSeenWords * 8 + 1];
+               char fs_hex[kStickyTableMax + 1];
+               const LONG fn = tf ? tf->n : 0;
+               for (int s = 0; s < kShitSeenWords; ++s)
+               {
+                  sprintf_s(sm_hex + s * 8, 9, "%08lX", (unsigned long)g_shit_shifted[s]);
+                  sprintf_s(om_hex + s * 8, 9, "%08lX", (unsigned long)g_shit_other[s]);
+               }
+               for (LONG k = 0; k < fn && k < kStickyTableMax; ++k)
+                  fs_hex[k] = kDiagCls[g_shit_first_cls[k] & 3];
+               fs_hex[(fn < kStickyTableMax) ? fn : kStickyTableMax] = '\0';
+               char pf_line[12288 + 128];
+               sprintf_s(pf_line, "[Luma] SR: tdf f=%ld %02d:%02d:%02d.%03d w=%ld e=%ld cov=%ld miss=%ld wr=%ld id=%d sc=%d lage=%ld lcov=%ld rsf=%ld ad=%ld rj=%ld jp=%ld sw=%ld sf=%ld mnear=%ld wrts=%ld,%ld,%ld,o%ld sn=%ld,%ld,%ld,%ld en=%ld,%ld,%ld,%ld px=%.3f,%.3f rf=%.5f,%.5f bm=%s tg=%ld sm=%s om=%s pre=%ld fs=%s gs=%ld ok=%ld",
+                  (long)frame, (int)st.wHour, (int)st.wMinute, (int)st.wSecond, (int)st.wMilliseconds,
+                  (long)wp, (long)(tf ? tf->n : 0), (long)fc, (long)fm, (long)fwr,
+                  (int)g_sticky_identify, (int)g_shit_scanning,
+                  (long)(frame - g_sticky_ref_frame),
+                  InterlockedExchange(&g_shit_latch_cov, -1),
+                  InterlockedExchange(&g_shit_ref_from_shift, 0),
+                  InterlockedExchange(&g_shit_ad_f, 0), InterlockedExchange(&g_shit_rj_f, 0),
+                  InterlockedExchange(&g_shit_jp_f, 0), InterlockedExchange(&g_shit_sweep_wr, 0),
+                  InterlockedExchange(&g_shit_sf_f, 0), InterlockedExchange(&g_shit_miss_near_f, 0),
+                  (long)wrt[0], (long)wrt[1], (long)wrt[2], (long)wrt[3],
+                  (long)sn[0], (long)sn[1], (long)sn[2], (long)sn[3],
+                  (long)ent[0], (long)ent[1], (long)ent[2], (long)ent[3],
+                  pdx, pdy, cur[1], cur[3], bm_hex, (long)g_shit_pub_frame,
+                  sm_hex, om_hex, (long)InterlockedExchange(&g_shit_pre_cov, 0), fs_hex,
+                  (long)InterlockedExchange(&g_gate_skipped, 0),   // 73: covers the gate refused
+                  (long)((g_tab_gate == 0) ? -1 : InterlockedCompareExchange(&g_gate_ok_cnt, 0, 0)));
+               reshade::log::message(reshade::log::level::info, pf_line);
+               for (int k = 0; k < kStickyTableMax; ++k)
+                  g_shit_first_cls[k] = 0;   // before the bits, so "first bit set" always has a class
+               for (int s = 0; s < kShitSeenWords; ++s)   // 72: only read by the line above, cleared only here
+               {
+                  InterlockedExchange(&g_shit_shifted[s], 0);
+                  InterlockedExchange(&g_shit_other[s], 0);
+                  InterlockedExchange(&g_shit_first[s], 0);
+               }
+            }
+            StickyGateTick();   // 73: tabgate, after the per frame line so gs=/ok= describe that frame
             for (int s = 0; s < kShitSeenWords; ++s)
+            {
                InterlockedExchange(&g_shit_wrote[s], 0);
+               InterlockedExchange(&g_shit_seen[s], 0);   // 70: cleared here, after the per frame line
+            }
          }
          LONG reason = 0;
          if (frame - g_shit_last_cov_frame > kStickyDeadFrames)
@@ -8492,9 +9387,15 @@ public:
             // ref is the reference matrix length (>0 proves the readback ran), active is the
             // offset that was applied on the frame just rendered.
             {
-               char jit_buffer[384];
+               char jit_buffer[448];
                const int jit_active = (g_matjit_px[0] != 0.0f || g_matjit_px[1] != 0.0f) ? 1 : 0;
                const LONG jit_writes = InterlockedExchange(&g_ref38_written, 0);
+               // 68: who wrote. "writes" above only counts the ref38 sweep and the table; mode 35
+               // has its own counters, and without them a clean run cannot be told apart from a
+               // run that silently wrote nothing at all (both look like zero dark frames).
+               const LONG jit_v2w = (LONG)InterlockedExchange((volatile LONG*)&g_v2_written, 0);
+               const LONG jit_v2b = (LONG)InterlockedExchange((volatile LONG*)&g_v2_blocks, 0);
+               const LONG jit_v2h = (LONG)InterlockedExchange((volatile LONG*)&g_v2_hits, 0);
                // 65: torn = reader attempts that overlapped a reference publish and were retried.
                // Non-zero proves the race this build removes was actually firing.
                const LONG jit_torn = InterlockedExchange(&g_jit_ref_tears, 0);
@@ -8509,8 +9410,10 @@ public:
                LONG d3 = InterlockedExchange(&g_jit_ref_dhist[3], 0);
                LONG d4 = InterlockedExchange(&g_jit_ref_dhist[4], 0);
                LONG d5 = InterlockedExchange(&g_jit_ref_dhist[5], 0);
-               sprintf_s(jit_buffer, "[Luma] SR: jit mode=%ld writes=%ld moved=%ld active=%d ref=%ld torn=%ld spins=%ld jrej=%ld jjmp=%ld jp=%ld d=%ld,%ld,%ld,%ld,%ld,%ld",
-                  (long)g_matjit_mode, (long)jit_writes, (long)g_cam_moved_frame, jit_active,
+               sprintf_s(jit_buffer, "[Luma] SR: jit mode=%ld writes=%ld v2w=%ld v2b=%ld v2h=%ld tabw=%ld moved=%ld active=%d ref=%ld torn=%ld spins=%ld jrej=%ld jjmp=%ld jp=%ld d=%ld,%ld,%ld,%ld,%ld,%ld",
+                  (long)g_matjit_mode, (long)jit_writes, (long)jit_v2w, (long)jit_v2b, (long)jit_v2h,
+                  (long)InterlockedExchange64(&g_shit_writes, 0),
+                  (long)g_cam_moved_frame, jit_active,
                   (long)g_taa_cb_len, (long)jit_torn, (long)jit_spins, (long)jit_refused, (long)jit_jumps,
                   (long)g_jit_ref_jump_x1e4, d0, d1, d2, d3, d4, d5);
                reshade::log::message(reshade::log::level::info, jit_buffer);
@@ -8540,20 +9443,30 @@ public:
             // table. "cov" not moving means no map covers a single entry, i.e. the handles rotated.
             if (g_sticky_enable == 2)
             {
-               char table_buffer[384];
+               char table_buffer[448];
                StickyTable* live = StickyTableLive();
                // 52: n is now one frame of writes (~400) instead of four, cov/miss are 64 bit, and
                // the miss is split into content / stale / handle gone so a bad window says why.
                // 57: pubstale = frames since the published table was committed. It is the one number
                // that says the run is delivering from an old table while a scan is open (pubstale
                // climbing with scan=1) instead of having lost the table entirely (pub=0).
+               // 66: wd = how far the blocks that were written sat from the reference (identical /
+               // within 1e-3 / within the old 2% / beyond), band = refusals the old 2% gate would
+               // have written. wd1 climbing means the new tolerance is still doing work; band > 0
+               // means the loose gate really was feeding writes.
                const LONG pubstale = (g_shit_pub_frame > 0) ? ((LONG)g_pass_frame_id - (LONG)g_shit_pub_frame) : -1;
-               sprintf_s(table_buffer, "[Luma] SR: sticky table n=%ld cov=%lld miss=%lld alrdy=%lld w=%lld pub=%ld pubstale=%ld scan=%ld fails=%ld lastcov=%ld win=%ld/%ld stale=%ld gone=%ld refunc=%ld",
+               const LONG wd0 = InterlockedExchange(&g_shit_wd[0], 0);
+               const LONG wd1 = InterlockedExchange(&g_shit_wd[1], 0);
+               const LONG wd2 = InterlockedExchange(&g_shit_wd[2], 0);
+               const LONG wd3 = InterlockedExchange(&g_shit_wd[3], 0);
+               const LONG band = InterlockedExchange(&g_shit_band, 0);
+               sprintf_s(table_buffer, "[Luma] SR: sticky table n=%ld cov=%lld miss=%lld alrdy=%lld w=%lld pub=%ld pubstale=%ld scan=%ld fails=%ld lastcov=%ld win=%ld/%ld stale=%ld gone=%ld refunc=%ld wd=%ld,%ld,%ld,%ld band=%ld eps=%ld",
                   (long)((live != nullptr) ? live->n : 0), (long long)g_shit_covered, (long long)g_shit_miss,
                   (long long)g_shit_already, (long long)g_shit_writes, (long)g_shit_pub_frame,
                   (long)pubstale, (long)g_shit_scanning, (long)g_shit_scan_fail,
                   (long)g_shit_last_cov_frame, (long)g_shit_win_cov, (long)g_shit_win_miss,
-                  (long)g_shit_stale, (long)g_shit_handle_gone, (long)g_shit_ref_unconfirmed);
+                  (long)g_shit_stale, (long)g_shit_handle_gone, (long)g_shit_ref_unconfirmed,
+                  wd0, wd1, wd2, wd3, band, (long)g_ref_match_x1e6);
                reshade::log::message(reshade::log::level::info, table_buffer);
             }
          }
@@ -8735,8 +9648,122 @@ public:
          {
             int value = 0;
             if (fscanf_s(tablediag_toggle, "%d", &value) == 1)
-               g_tablediag = (value != 0) ? 1 : 0;
+               g_tablediag = (value == 2) ? 2 : (value != 0) ? 1 : 0;   // 69: 2 = per frame line
             fclose(tablediag_toggle);
+         }
+
+         // 67: writer attribution. Two switches, read like every other one (both ways), that leave
+         // the path reading and recording but stop it storing. Only a debug knob: the product runs
+         // with both files at 0.
+         FILE* sweep_off_toggle = nullptr;
+         if (fopen_s(&sweep_off_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sweepoff.txt", "r") == 0 && sweep_off_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(sweep_off_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_sweep_off, (value != 0) ? 1 : 0);
+            fclose(sweep_off_toggle);
+         }
+         FILE* deliver_off_toggle = nullptr;
+         if (fopen_s(&deliver_off_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\deliveroff.txt", "r") == 0 && deliver_off_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(deliver_off_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_deliver_off, (value != 0) ? 1 : 0);
+            fclose(deliver_off_toggle);
+         }
+         // 68: the sweep uses the delivery's identity (see g_sweep_tight).
+         FILE* sweep_tight_toggle = nullptr;
+         if (fopen_s(&sweep_tight_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sweeptight.txt", "r") == 0 && sweep_tight_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(sweep_tight_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_sweep_tight, (value != 0) ? 1 : 0);
+            fclose(sweep_tight_toggle);
+         }
+         // 68: the sweep as the only writer (see g_sweep_sole).
+         FILE* sweep_sole_toggle = nullptr;
+         if (fopen_s(&sweep_sole_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sweepsole.txt", "r") == 0 && sweep_sole_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(sweep_sole_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_sweep_sole, (value != 0) ? 1 : 0);
+            fclose(sweep_sole_toggle);
+         }
+         // 69: scanwin.txt / refskip.txt (see g_scan_win, g_ref_skip).
+         FILE* scanwin_toggle = nullptr;
+         if (fopen_s(&scanwin_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\scanwin.txt", "r") == 0 && scanwin_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(scanwin_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_scan_win, (value != 0) ? 1 : 0);
+            fclose(scanwin_toggle);
+         }
+         FILE* refskip_toggle = nullptr;
+         if (fopen_s(&refskip_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\refskip.txt", "r") == 0 && refskip_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(refskip_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_ref_skip, (value != 0) ? 1 : 0);
+            fclose(refskip_toggle);
+         }
+         // 68: accept a block that holds ref(frame-1) and rewrite it (see g_ref_prev_ok).
+         FILE* refprev_toggle = nullptr;
+         if (fopen_s(&refprev_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\refprev.txt", "r") == 0 && refprev_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(refprev_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_ref_prev_ok, (value != 0) ? 1 : 0);
+            fclose(refprev_toggle);
+         }
+         // 68: structural identity + in-place shift (see g_struct_id).
+         FILE* struct_toggle = nullptr;
+         if (fopen_s(&struct_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\structid.txt", "r") == 0 && struct_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(struct_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_struct_id, (value != 0) ? 1 : 0);
+            fclose(struct_toggle);
+         }
+         // 67: which pass's copies the delivery is allowed to write (see StickyRtAllowed).
+         FILE* rtmask_toggle = nullptr;
+         if (fopen_s(&rtmask_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\rtmask.txt", "r") == 0 && rtmask_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(rtmask_toggle, "%d", &value) == 1 && value >= 0 && value <= 4)
+               InterlockedExchange(&g_rt_mask, value);
+            fclose(rtmask_toggle);
+         }
+         // 73: tabgate.txt experiment switch (see g_tab_gate). Unlike the switches above it falls
+         // back to 0 when the file is missing or unreadable, so deleting it is the product setting.
+         {
+            LONG gate_value = 0;
+            FILE* gate_toggle = nullptr;
+            if (fopen_s(&gate_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\tabgate.txt", "r") == 0 && gate_toggle != nullptr)
+            {
+               int value = 0;
+               if (fscanf_s(gate_toggle, "%d", &value) == 1 && value >= 0 && value <= 2)
+                  gate_value = value;
+               fclose(gate_toggle);
+            }
+            InterlockedExchange(&g_tab_gate, gate_value);
+         }
+         // 67: keep the table's coverage monotone across rebuilds.
+         FILE* union_toggle = nullptr;
+         if (fopen_s(&union_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\tableunion.txt", "r") == 0 && union_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(union_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_table_union, (value != 0) ? 1 : 0);
+            fclose(union_toggle);
+         }
+         // 67: run the sweep on every map (fills the holes the table leaves inside one frame).
+         FILE* sweepmap_toggle = nullptr;
+         if (fopen_s(&sweepmap_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sweepmap.txt", "r") == 0 && sweepmap_toggle != nullptr)
+         {
+            int value = 0;
+            if (fscanf_s(sweepmap_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_force_sweep_map, (value != 0) ? 1 : 0);
+            fclose(sweepmap_toggle);
          }
 
          // 56: the coverage gate's threshold, in percent of a map's decidable entries. 0 (and a
@@ -8749,6 +9776,22 @@ public:
             if (fscanf_s(minpct_toggle, "%d", &value) == 1)
                g_tabledeliver_minpct = (value > 0 && value <= 100) ? value : 0;
             fclose(minpct_toggle);
+         }
+
+         // 67: the delivery's identity tolerance, in percent (0.1 = 1e-3). Same file-toggled A/B
+         // convention as everything else, so one boot can compare the identity band against an
+         // exact match (0.001 = 1e-5) while the camera is moving.
+         FILE* refeps_toggle = nullptr;
+         if (fopen_s(&refeps_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\refeps.txt", "r") == 0 && refeps_toggle != nullptr)
+         {
+            float pct = 0.1f;
+            if (fscanf_s(refeps_toggle, "%f", &pct) == 1 && pct >= 0.0f)
+            {
+               if (pct > 100.0f)
+                  pct = 100.0f;
+               InterlockedExchange(&g_ref_match_x1e6, (LONG)(pct * 10000.0f + 0.5f));
+            }
+            fclose(refeps_toggle);
          }
 
          // 44: camera motion gate. 0 = automatic (default), 1 = always jitter, 2 = never.
