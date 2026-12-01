@@ -3879,6 +3879,17 @@ static LONG     g_shit_rt_cnt[3] = {};
 // below the fraction in tabledeliver_minpct.txt nothing of that map is written. 0 disables it.
 static volatile LONG g_tabledeliver_minpct = 0;
 static volatile LONG64 g_shit_gated = 0;               // maps the gate refused
+// 78: groupall.txt. One handle holds one copy set (a copy per draw over the same 64 bytes), and the
+// black frames of 77 are the state in which that set is written only in part: the draws whose copy
+// was written jitter, the ones whose copy was refused do not, and the two disagree by a subpixel
+// offset instead of by a whole matrix - which is what paints the block. 1 = the delivery decides
+// for the whole handle before it stores anything: one refused entry drops every entry of it. The
+// per-entry verdict (55/66/68) stays the fallback. Product default is 1: the 78 test (same boot,
+// groupall 0/1/0/1 under a continuous yaw) measured 13.54% -> 0.12% dark, heavy 156 -> 1, and 0
+// keeps the old behaviour byte for byte for one-boot A/B.
+static volatile LONG g_group_all = 1;
+static volatile LONG g_shit_group_drop_handles = 0;    // handles dropped whole by groupall
+static volatile LONG64 g_shit_group_drop_entries = 0;  // entries those handles withheld
 // 66: what the identity test actually saw, per 240 frame report. wd = distance from the reference
 // of the blocks that were written (<1e-5 / <1e-3 / <2% / above); band = blocks refused although
 // they were within the old 2% tolerance, i.e. exactly the writes the loose gate used to perform.
@@ -5198,6 +5209,78 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
       }
    }
    int written = 0;
+   // 78: groupall.txt - the handle's copy set is all or nothing. This pass classifies every entry
+   // the execution pass below would store and counts the ones it would refuse; a single refusal
+   // drops the whole handle. It stores nothing (so StickyShiftCached cannot move between the two
+   // passes) and increments no existing counter - the w/e ratio has to stay comparable with
+   // groupall=0. Entries the gate does not release are not part of the verdict (they are skipped
+   // either way), and neither are the ones rtmask excludes, which is a diagnostic.
+   LONG ga_drop = 0;
+   if (g_group_all != 0)
+   {
+      LONG refused = 0;
+      const float ga_eps = (float)g_ref_match_x1e6 * 1e-6f;
+      for (LONG i = StickyLowerBound(t, n, handle); i < n; ++i)
+      {
+         const StickyHit& h = t->e[i];
+         if (h.handle != handle)
+            break;
+         if (h.offset < region_offset)
+            continue;
+         if (h.offset + 64ull > region_end)
+            break;
+         if (g_tab_gate != 0 && i < kStickyTableMax)
+         {
+            const LONG gbit = (LONG)(1u << (i & 31));
+            if (!(InterlockedOr(&g_gate_ok[i >> 5], 0) & gbit))
+               continue;
+         }
+         const float* gp = (const float*)(base + (h.offset - region_offset));
+         if (StickyShiftCached(gp, frame, dx, dy))
+            continue;   // already carries this frame's shift; settled, like in the write path
+         const bool gtr = (h.transposed != 0);
+         if (g_struct_id != 0)
+         {
+            // structid stores the block's own matrix, so its identity test is the structural one.
+            bool gtr2 = false;
+            if (!StickyStructLooksLikeRef(gp, ref, gtr, &gtr2))
+               ++refused;
+            continue;
+         }
+         if (!StickyRtAllowed(h.rt0))
+            continue;   // rtmask skips it in the write path too, so it is no part of the verdict
+         float gd = StickyCanonDelta(ref, gp, gtr);
+         if (gd > ga_eps)
+         {
+            const float gother = StickyCanonDelta(ref, gp, !gtr);
+            if (gother < gd)
+               gd = gother;
+         }
+         if (gd <= ga_eps)
+            continue;   // REF - this frame's unjittered view projection
+         bool gstale = false;
+         float gprev[16];
+         if (StickyPrevRef(gprev, frame))
+         {
+            float gdp = StickyCanonDelta(gprev, gp, gtr);
+            if (gdp > ga_eps)
+            {
+               const float gother = StickyCanonDelta(gprev, gp, !gtr);
+               if (gother < gdp)
+                  gdp = gother;
+            }
+            gstale = (gdp <= ga_eps);
+         }
+         if (!gstale)
+            ++refused;   // OTHER - the write path would leave it alone, so the set would split
+      }
+      if (refused > 0)
+      {
+         ga_drop = 1;
+         InterlockedIncrement(&g_shit_group_drop_handles);
+         InterlockedAdd64(&g_shit_group_drop_entries, (LONG64)refused);
+      }
+   }
    for (LONG i = StickyLowerBound(t, n, handle); i < n; ++i)
    {
       const StickyHit& h = t->e[i];
@@ -5296,7 +5379,10 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
                InterlockedExchange(&g_shit_base_frame[i], frame);
             }
          }
-         StickyPatchTracked(base, m, tr, dx, dy, frame, i, handle, h.offset);
+         // 78: a dropped handle keeps every counter below (w/e must stay comparable with
+         // groupall=0) and withholds only the store; gad/gae say how much of the set that was.
+         if (ga_drop == 0)
+            StickyPatchTracked(base, m, tr, dx, dy, frame, i, handle, h.offset);
          ++written;
          InterlockedIncrement(&g_shit_struct_wr);
          InterlockedIncrement(&g_shit_frame_wr);
@@ -5454,7 +5540,8 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
          InterlockedOr(&g_gate_fw[i >> 5], (LONG)(1u << (i & 31)));   // 73: rate of mode 1
       if (g_tablediag == 2)
          StickyDiagCover(i, 1, nullptr);   // 72
-      StickyPatchTracked(ref, m, transposed, dx, dy, frame, i, handle, h.offset);
+      if (ga_drop == 0)   // 78: same rule, the counters below still run
+         StickyPatchTracked(ref, m, transposed, dx, dy, frame, i, handle, h.offset);
       ++written;
       InterlockedIncrement(&g_shit_frame_wr);   // 68: see g_shit_frame_wr
       InterlockedIncrement64(&g_shit_writes);
@@ -9494,12 +9581,17 @@ public:
                LONG d3 = InterlockedExchange(&g_jit_ref_dhist[3], 0);
                LONG d4 = InterlockedExchange(&g_jit_ref_dhist[4], 0);
                LONG d5 = InterlockedExchange(&g_jit_ref_dhist[5], 0);
-               sprintf_s(jit_buffer, "[Luma] SR: jit mode=%ld writes=%ld v2w=%ld v2b=%ld v2h=%ld tabw=%ld moved=%ld active=%d ref=%ld torn=%ld spins=%ld jrej=%ld jjmp=%ld jp=%ld d=%ld,%ld,%ld,%ld,%ld,%ld",
+               // 78: gad / gae - handles the groupall verdict dropped whole and the entries those
+               // handles would have stored (see g_group_all). Both 0 with groupall=1 means no set
+               // was ever split, i.e. the pre-pass never had to fire.
+               const LONG ga_handles = InterlockedExchange(&g_shit_group_drop_handles, 0);
+               const LONG ga_entries = (LONG)InterlockedExchange64(&g_shit_group_drop_entries, 0);
+               sprintf_s(jit_buffer, "[Luma] SR: jit mode=%ld writes=%ld v2w=%ld v2b=%ld v2h=%ld tabw=%ld moved=%ld active=%d ref=%ld torn=%ld spins=%ld jrej=%ld jjmp=%ld jp=%ld d=%ld,%ld,%ld,%ld,%ld,%ld gad=%ld gae=%ld",
                   (long)g_matjit_mode, (long)jit_writes, (long)jit_v2w, (long)jit_v2b, (long)jit_v2h,
                   (long)InterlockedExchange64(&g_shit_writes, 0),
                   (long)g_cam_moved_frame, jit_active,
                   (long)g_taa_cb_len, (long)jit_torn, (long)jit_spins, (long)jit_refused, (long)jit_jumps,
-                  (long)g_jit_ref_jump_x1e4, d0, d1, d2, d3, d4, d5);
+                  (long)g_jit_ref_jump_x1e4, d0, d1, d2, d3, d4, d5, ga_handles, ga_entries);
                reshade::log::message(reshade::log::level::info, jit_buffer);
             }
             // 44: the sticky delivery has to be verifiable in a release build, which has no diag
@@ -9830,6 +9922,21 @@ public:
                fclose(gate_toggle);
             }
             InterlockedExchange(&g_tab_gate, gate_value);
+         }
+         // 78: groupall.txt (see g_group_all). A missing or unreadable file keeps the product
+         // default 1 (whole-handle delivery); 0 restores the per-entry verdict byte for byte, so one
+         // boot can A/B the two against the same dark frame rate.
+         {
+            LONG group_value = 1;
+            FILE* group_toggle = nullptr;
+            if (fopen_s(&group_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\groupall.txt", "r") == 0 && group_toggle != nullptr)
+            {
+               int value = 0;
+               if (fscanf_s(group_toggle, "%d", &value) == 1 && value >= 0 && value <= 1)
+                  group_value = value;
+               fclose(group_toggle);
+            }
+            InterlockedExchange(&g_group_all, group_value);
          }
          // 67: keep the table's coverage monotone across rebuilds.
          FILE* union_toggle = nullptr;
