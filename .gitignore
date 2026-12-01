@@ -67,3 +67,6 @@ deploy-*.ps1
 
 # Shader disassembly dumps
 *.asm
+
+# Digimon STTS: local source snapshots before risky edits (per session, not history)
+Source/Games/_Template/main.cpp.bak-*
