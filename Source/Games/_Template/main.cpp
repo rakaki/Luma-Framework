@@ -3962,6 +3962,30 @@ static volatile LONG g_gate_rf_valid = 0;            // mode 2: a previous refer
 static float g_gate_rf[2] = {};                     // mode 2: previous reference, elements 1 and 3
 #define kGateCovMin 40
 #define kGateRateMin 0.8f
+// 76: mode 1 judged per entry, so after a table generation change (or a 0 -> 1 switch) the entries of
+// one copy set reached the 40 frame threshold one after another and 2~4 s of half written copy sets
+// went out (75: 9.44% black in a 4 s window, every 2 min). The verdict is now taken per copy group -
+// every entry recorded into the same render target (StickyHit::rt0) is one group - so a group is
+// allowed as a whole or not at all. Group keys are the raw rt0 values, at most kGateGroupMax of them
+// (this game has 2); anything beyond that shares the last bucket, which can only make a group later.
+#define kGateGroupMax 8
+static LONG     g_gate_gid[kStickyTableMax];        // entry -> group, written by StickyGateTick only
+static uint64_t g_gate_grt[kGateGroupMax];          // group key (rt0)
+static LONG     g_gate_gact[kGateGroupMax];         // entries of the group with cov > 0
+static LONG     g_gate_gmin[kGateGroupMax];         // B1: smallest cov among those entries
+static LONG     g_gate_gscov[kGateGroupMax];        // B2: sum of cov
+static LONG     g_gate_gswrt[kGateGroupMax];        // B2: sum of wrt
+static unsigned char g_gate_gok[kGateGroupMax];     // current verdict per group (persists between ticks)
+static unsigned char g_gate_gnew[kGateGroupMax];    // a fresh verdict was taken this tick
+// 76: the first group implementation asked every entry that ever had a cover to reach 40 (B1) and the
+// group never came out again - an entry that is covered a handful of times and then culled sits at
+// cov = 5 for ever and pins the whole set (measured: 8399 frames with w = 0, 12:50 onwards). B2's
+// group average write rate had the same outcome (0.8 is never reached when a fifth of the entries
+// score 0). So the verdict only looks at the entries the delivery covers in the frame being judged:
+// those are the ones whose write would be half a set. g_gate_lcf holds the last tick an entry was
+// covered, g_gate_tick counts boundaries.
+static LONG     g_gate_lcf[kStickyTableMax];
+static LONG     g_gate_tick = 0;
 // 67: tableunion.txt. 1 = a rebuild merges the outgoing table instead of replacing it, so the set of
 // addresses written cannot shrink from one table generation to the next (see StickyTableCommit).
 static volatile LONG g_table_union = 0;
@@ -8529,8 +8553,18 @@ public:
                InterlockedExchange(&g_gate_cov[k], 0);
                InterlockedExchange(&g_gate_wrt[k], 0);
             }
+            for (int g = 0; g < kGateGroupMax; ++g)
+            {
+               g_gate_gok[g] = 0;
+               g_gate_gnew[g] = 0;
+            }
             InterlockedExchange(&g_gate_tg, g_shit_pub_frame);
          }
+         // 76: 1) accumulate per entry and take no verdict yet - a refused entry has to keep counting
+         // or its group could never leave the ramp; 2) build the copy groups from StickyHit::rt0;
+         // 3) one verdict per group; 4) apply it to every entry of the group and restart the counters
+         // of the whole group together, so a set is written completely or not at all.
+         const LONG tick = ++g_gate_tick;
          for (LONG k = 0; k < gn; ++k)
          {
             const LONG bit = (LONG)(1u << (k & 31));
@@ -8542,18 +8576,68 @@ public:
                InterlockedIncrement(&g_gate_wrt[k]);
             }
             if (cov)
-               InterlockedIncrement(&g_gate_cov[k]);
-            if (g_gate_cov[k] >= kGateCovMin)
             {
-               const LONG c = InterlockedExchange(&g_gate_cov[k], 0);
-               const LONG w = InterlockedExchange(&g_gate_wrt[k], 0);
-               if (w * 5 >= c * 4)   // wrt/cov >= kGateRateMin
-                  InterlockedOr(&g_gate_ok[k >> 5], bit);
-               else
-                  InterlockedAnd(&g_gate_ok[k >> 5], ~bit);
+               g_gate_lcf[k] = tick;
+               InterlockedIncrement(&g_gate_cov[k]);
             }
-            if (InterlockedOr(&g_gate_ok[k >> 5], 0) & bit)
+         }
+         LONG ng = 0;
+         for (LONG g = 0; g < kGateGroupMax; ++g)
+         {
+            g_gate_grt[g] = 0;
+            g_gate_gact[g] = 0;
+            g_gate_gmin[g] = 0x7FFFFFFF;
+            g_gate_gscov[g] = 0;
+            g_gate_gswrt[g] = 0;
+            g_gate_gnew[g] = 0;
+         }
+         for (LONG k = 0; k < gn; ++k)
+         {
+            const uint64_t key = gt->e[k].rt0;
+            LONG g = -1;
+            for (LONG r = 0; r < ng; ++r)
+               if (g_gate_grt[r] == key) { g = r; break; }
+            if (g < 0)
+            {
+               if (ng < kGateGroupMax) { g = ng; g_gate_grt[ng++] = key; }
+               else g = kGateGroupMax - 1;      // more passes than buckets: share, i.e. only later
+            }
+            g_gate_gid[k] = g;
+            const LONG c = g_gate_cov[k];
+            g_gate_gscov[g] += c;
+            g_gate_gswrt[g] += g_gate_wrt[k];
+            if (c > 0 && g_gate_lcf[k] == tick)   // only the entries this frame delivers for count
+            {
+               ++g_gate_gact[g];
+               if (c < g_gate_gmin[g]) g_gate_gmin[g] = c;
+            }
+         }
+         // B1: a verdict is taken only once every entry the frame delivers for has 40 covers behind it;
+         // until then the previous verdict stays in force. Without that latch a released set was refused
+         // again on the very next frame (cov had just been restarted), which cost 98% of the writes
+         // (106 write frames out of 8746 in the 12:44 run).
+         for (LONG g = 0; g < ng; ++g)
+            if (g_gate_gact[g] > 0 && g_gate_gmin[g] >= kGateCovMin)
+            {
+               g_gate_gok[g] = 1;      // the set is rated: it goes out as a whole
+               g_gate_gnew[g] = 1;
+            }
+         for (LONG k = 0; k < gn; ++k)
+         {
+            const LONG bit = (LONG)(1u << (k & 31));
+            const LONG g = g_gate_gid[k];
+            if (g_gate_gnew[g])         // restart the evidence of the whole set together
+            {
+               InterlockedExchange(&g_gate_cov[k], 0);
+               InterlockedExchange(&g_gate_wrt[k], 0);
+            }
+            if (g_gate_gok[g])
+            {
+               InterlockedOr(&g_gate_ok[k >> 5], bit);
                ++okc;
+            }
+            else
+               InterlockedAnd(&g_gate_ok[k >> 5], ~bit);
          }
       }
       else if (g_tab_gate == 2)
