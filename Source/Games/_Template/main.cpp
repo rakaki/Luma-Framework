@@ -378,10 +378,22 @@ static LONG WINAPI DiagExceptionLogger(EXCEPTION_POINTERS* info)
    return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static PVOID s_diag_veh_handle = nullptr;
+
 static void InstallDiagExceptionLogger()
 {
-   AddVectoredExceptionHandler(1, &DiagExceptionLogger);
+   if (s_diag_veh_handle == nullptr)
+      s_diag_veh_handle = AddVectoredExceptionHandler(1, &DiagExceptionLogger);
    DiagLogF("DIAG: crash breadcrumbs installed (phase at %p)", (void*)&g_diag_phase);
+}
+
+static void RemoveDiagExceptionLogger()
+{
+   if (s_diag_veh_handle != nullptr)
+   {
+      RemoveVectoredExceptionHandler(s_diag_veh_handle);
+      s_diag_veh_handle = nullptr;
+   }
 }
 
 // Logs the creation stack of every distinct render target size, so we can find the
@@ -9358,11 +9370,39 @@ public:
          static int s_diag_tick = 0;
          if ((++s_diag_tick % 240) == 10)
          {
-            char diag_buffer[512];
+            const char* bb_fmt = "UNK";
+            int sc_cs = -1;
+            int out_cs = -1;
+            if (auto sc3 = device_data.GetMainNativeSwapchain())
+            {
+               DXGI_SWAP_CHAIN_DESC sc_desc = {};
+               if (SUCCEEDED(sc3->GetDesc(&sc_desc)))
+                  bb_fmt = DiagFmtName(sc_desc.BufferDesc.Format);
+               constexpr GUID kSkidCs = { 0x18b57e4, 0x1493, 0x4953, { 0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5 } };
+               DXGI_COLOR_SPACE_TYPE cs_val = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+               UINT cs_sz = sizeof(cs_val);
+               if (SUCCEEDED(sc3->GetPrivateData(kSkidCs, &cs_sz, &cs_val)) && cs_sz == sizeof(cs_val))
+                  sc_cs = (int)cs_val;
+               com_ptr<IDXGIOutput> out;
+               if (SUCCEEDED(sc3->GetContainingOutput(&out)))
+               {
+                  com_ptr<IDXGIOutput6> out6;
+                  if (SUCCEEDED(out->QueryInterface(&out6)))
+                  {
+                     DXGI_OUTPUT_DESC1 od1 = {};
+                     if (SUCCEEDED(out6->GetDesc1(&od1)))
+                        out_cs = (int)od1.ColorSpace;
+                  }
+               }
+            }
+            char diag_buffer[768];
             sprintf_s(diag_buffer,
-               "[Luma] DIAG: mode=%d upgrade=%d paper=%.0f peak=%.0f post=%d vanilla=%d gamma=%d gamut=%d early=%d ui=%d dispComp=%d compRan=%d pp=%d | SR calls=%ld drawn=%ld noCapture=%ld cooldown=%ld noRtv=%ld size=%ld updSet=%ld drawFail=%ld",
+               "[Luma] DIAG: mode=%d upgrade=%d upgType=%d bb=%s cs=%d outCs=%d hdrSup=%d hdrEn=%d paper=%.0f peak=%.0f hdrPaper=%.0f hdrPeak=%.0f post=%d vanilla=%d gamma=%d gamut=%d early=%d ui=%d dispComp=%d compRan=%d pp=%d | SR calls=%ld drawn=%ld noCapture=%ld cooldown=%ld noRtv=%ld size=%ld updSet=%ld drawFail=%ld",
                (int)cb_luma_global_settings.DisplayMode, (int)swapchain_upgrade_type,
+               (int)swapchain_format_upgrade_type, bb_fmt, sc_cs, out_cs,
+               hdr_supported_display ? 1 : 0, hdr_enabled_display ? 1 : 0,
                cb_luma_global_settings.ScenePaperWhite, cb_luma_global_settings.ScenePeakWhite,
+               s_hdr_paper_white, s_hdr_peak_white,
                (int)GetShaderDefineCompiledNumericalValue(POST_PROCESS_SPACE_TYPE_HASH),
                (int)GetShaderDefineCompiledNumericalValue(VANILLA_ENCODING_TYPE_HASH),
                (int)GetShaderDefineCompiledNumericalValue(GAMMA_CORRECTION_TYPE_HASH),
@@ -10411,7 +10451,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 {
    if (ul_reason_for_call != DLL_PROCESS_ATTACH)
    {
-      return CoreMain(hModule, ul_reason_for_call, lpReserved);
+      BOOL r = CoreMain(hModule, ul_reason_for_call, lpReserved);
+      if (ul_reason_for_call == DLL_PROCESS_DETACH && lpReserved == nullptr)
+      {
+         RemoveDiagExceptionLogger();
+         MH_DisableHook(MH_ALL_HOOKS);
+         MH_Uninitialize();
+      }
+      return r;
    }
 
    DiagLog("1 attach");
