@@ -57,13 +57,77 @@
 #include <mutex>
 #include <set>
 
+// 80: every switch and diagnostic file used to be opened through an absolute path into the
+// developer's Binaries folder, which a published addon cannot reach. The folder is now resolved
+// once at runtime from the module this addon was loaded from - ReShade loads Luma-_Template.addon
+// from the game folder, so that is where a user drops tabgate.txt and friends. The process working
+// directory is tried next, and the old developer path last so the research scripts that still
+// write into Binaries keep working unchanged. A file that exists nowhere leaves the product
+// default in place, which is the same behaviour a player's install has always had.
+static char g_switch_dir_probe = 0;   // any address inside this module; never read
+
+static const char* SwitchDir(void)
+{
+   static char dir[MAX_PATH] = { 0 };
+   static volatile LONG once = 0;
+   if (InterlockedCompareExchange(&once, 1, 0) != 0)
+      return dir;
+   char path[MAX_PATH] = { 0 };
+   HMODULE mod = nullptr;
+   if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+         &g_switch_dir_probe, &mod) && mod != nullptr)
+   {
+      const DWORD n = GetModuleFileNameA(mod, path, MAX_PATH);
+      if (n > 0 && n < MAX_PATH)
+      {
+         char* slash = strrchr(path, '\\');
+         if (slash != nullptr && (slash - path) > 0)
+         {
+            *slash = '\0';
+            strncpy_s(dir, path, _TRUNCATE);
+         }
+      }
+   }
+   if (dir[0] == '\0')
+      GetCurrentDirectoryA(MAX_PATH, dir);
+   return dir;
+}
+
+static const char* LegacySwitchPath(const char* name)
+{
+   static char buf[MAX_PATH] = { 0 };
+   sprintf_s(buf, MAX_PATH, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\%s", name);
+   return buf;
+}
+
+static const char* SwitchPath(int slot, const char* name)
+{
+   static char buf[3][MAX_PATH];
+   char* out = buf[slot % 3];
+   sprintf_s(out, MAX_PATH, "%s\\%s", SwitchDir(), name);
+   return out;
+}
+
+// Switches are polled every frame, several of them per frame, so the three path buffers are used
+// round robin: a caller's path stays valid until three more calls have happened.
+static bool SwitchOpen(FILE** fp, const char* name, const char* mode)
+{
+   static volatile LONG slot = 0;
+   const int s = (int)(InterlockedIncrement(&slot) % 3);
+   if (fopen_s(fp, SwitchPath(s, name), mode) == 0 && *fp != nullptr)
+      return true;
+   *fp = nullptr;
+   return fopen_s(fp, LegacySwitchPath(name), mode) == 0 && *fp != nullptr;
+}
+
+
 #if DEVELOPMENT
 static void DiagLogF(const char* fmt, ...)
 {
    static std::mutex s_mutex;
    std::lock_guard<std::mutex> lock(s_mutex);
    FILE* f = nullptr;
-   if (fopen_s(&f, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\dllmain_trace.txt", "a") == 0 && f != nullptr)
+   if (SwitchOpen(&f, "dllmain_trace.txt", "a"))
    {
       va_list args;
       va_start(args, fmt);
@@ -116,7 +180,7 @@ static bool ProbeCreateSwapchain(reshade::api::device_api api, reshade::api::swa
    unsigned int width = 0;
    unsigned int height = 0;
    FILE* file = nullptr;
-   if (fopen_s(&file, "C:\Users\da7\dev\luma-fw\Binaries\swapforce.txt", "r") == 0 && file != nullptr)
+   if (SwitchOpen(&file, "swapforce.txt", "r"))
    {
       if (fscanf_s(file, "%ux%u", &width, &height) != 2)
          width = height = 0;
@@ -267,7 +331,7 @@ static LONG WINAPI DiagExceptionLogger(EXCEPTION_POINTERS* info)
    FormatDiagThreads(unmap_tids, sizeof(unmap_tids), g_diag_unmap_threads);
 
    FILE* f = nullptr;
-   if (fopen_s(&f, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\dllmain_trace.txt", "a") == 0 && f != nullptr)
+   if (SwitchOpen(&f, "dllmain_trace.txt", "a"))
    {
       fprintf(f, "MATJIT EXCEPTION code=%08lX addr=%p info0=%p info1=%p rip=%p tid=%ld\n",
          (unsigned long)code, (void*)info->ExceptionRecord->ExceptionAddress,
@@ -814,7 +878,7 @@ static const char* const s_hdr_config_section = "Luma HDR";
 
 static void WriteSrRateFile(float scale)
 {
-   const char* candidates[] = { "sr_rate.txt", "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sr_rate.txt" };
+   const char* candidates[] = { "sr_rate.txt", LegacySwitchPath("sr_rate.txt") };
    char buffer[32];
    sprintf_s(buffer, "%.4f", (double)scale);
    for (const char* candidate : candidates)
@@ -968,7 +1032,7 @@ static void InstallViewSizeHook()
 {
    // "sr_rate.txt" next to the game exe is the shipped switch; the developer copy is the
    // fallback so the dev build keeps working without touching the game folder.
-   const char* candidates[] = { "sr_rate.txt", "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sr_rate.txt" };
+   const char* candidates[] = { "sr_rate.txt", LegacySwitchPath("sr_rate.txt") };
    for (const char* candidate : candidates)
    {
       FILE* file = nullptr;
@@ -1411,7 +1475,7 @@ static void PassDumpView(FILE* file, const char* tag, ID3D11View* view, bool dep
 
 static void PassDumpBegin()
 {
-   if (fopen_s(&g_pass_dump_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\passdump_out.txt", "w") != 0)
+   if (!SwitchOpen(&g_pass_dump_file, "passdump_out.txt", "w"))
       g_pass_dump_file = nullptr;
    g_pass_size_base = g_pass_size_count;
    g_cb_dump_keys.clear();
@@ -1634,7 +1698,7 @@ static void ScanForRepeatedMatrix(const BigBufferMap& map)
       return;
 
    FILE* f = nullptr;
-   if (fopen_s(&f, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\matrix_scan.txt", "a") != 0 || f == nullptr)
+   if (!SwitchOpen(&f, "matrix_scan.txt", "a"))
       return;
 
    fprintf(f, "BUFFER handle=%llX size=%llu offset=%llu maps=%d\n",
@@ -3908,6 +3972,12 @@ static volatile LONG g_shit_dref[6] = {};
 // deliveroff.txt = 1 does the same for the table delivery. One boot can then attribute a black
 // frame to one of the two instead of the pair.
 static volatile LONG g_sweep_off = 0;
+// 80: rescanstore.txt. During a rescan the published table stops delivering (57) and the ref38
+// sweep takes over - but a sweep frame only writes a few hundred of the ~30k covers a frame holds,
+// so the copy set is written in part, which is the black frame of 67. With this at its default 0
+// the sweep only learns while a live table exists and the frames of the window stay unwritten
+// (the delivery resumes the moment the new table is committed). 1 restores the old behaviour.
+static volatile LONG g_rescan_store = 0;
 static volatile LONG g_deliver_off = 0;
 // 68: sweepsole.txt. The sweep walks every bind the frame recorded (the publishing build refreshes
 // that list on every draw through LearnExactCbBindingSlots), so its write set is complete by
@@ -4476,7 +4546,14 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
       return 0;
 
    // 69: with scanwin.txt the sweep only learns inside the scan window (see g_scan_win).
-   const bool sweep_store = (g_sweep_off == 0) && !(g_scan_win != 0 && g_sticky_identify != 0);
+   // 80: a rescan over a live table leaves the sweep as the only writer, and it writes a couple of
+   // hundred blocks out of the ~30k covers a frame holds - a few percent of the copy set, which is
+   // the "half a copy set is worse than none" of 67. It learns instead, and the table delivers once
+   // the new one is committed. rescanstore.txt = 1 restores the old behaviour for a same boot A/B.
+   const bool rescan_learn_only = (g_rescan_store == 0 && g_sticky_identify != 0 &&
+      g_sticky_enable == 2 && StickyTableLive() != nullptr);
+   const bool sweep_store = (g_sweep_off == 0) &&
+      !(g_scan_win != 0 && g_sticky_identify != 0) && !rescan_learn_only;
 
    float ref[16];
    SnapshotJitRef(ref);   // 65: one consistent generation for the whole map
@@ -6615,7 +6692,7 @@ namespace EngineSettings
    {
       float wanted = 0.f;
       FILE* file = nullptr;
-      if (fopen_s(&file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sr_rate.txt", "r") != 0 || file == nullptr)
+      if (!SwitchOpen(&file, "sr_rate.txt", "r"))
          return;
       const int scanned = fscanf_s(file, "%f", &wanted);
       fclose(file);
@@ -6837,7 +6914,7 @@ static void FlushPendingCbCopies(ID3D11Device* device)
    if (ctx.get() != nullptr)
    {
       if (g_cb_bytes_file == nullptr)
-         fopen_s(&g_cb_bytes_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\vcb_out.txt", "w");
+         (void)SwitchOpen(&g_cb_bytes_file, "vcb_out.txt", "w");
       if (g_cb_bytes_file != nullptr)
          fprintf(g_cb_bytes_file, "FRAME draws=%ld\n", (long)g_frame_draw_index);
 
@@ -7126,7 +7203,7 @@ public:
 
       {
          FILE* mode_file = nullptr;
-         if (fopen_s(&mode_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\probe_mode.txt", "r") == 0 && mode_file != nullptr)
+         if (SwitchOpen(&mode_file, "probe_mode.txt", "r"))
          {
             if (fscanf_s(mode_file, "%d", &g_probe_mode) != 1)
                g_probe_mode = 0;
@@ -7166,7 +7243,7 @@ public:
       reshade::register_event<reshade::addon_event::update_buffer_region>(&ProbeUpdateBufferRegion);
       DiagLogF("CBUPD: buffer upload probes registered");
       FILE* mode_file = nullptr;
-      if (fopen_s(&mode_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\probe_mode.txt", "r") == 0 && mode_file != nullptr)
+      if (SwitchOpen(&mode_file, "probe_mode.txt", "r"))
       {
          if (fscanf_s(mode_file, "%d", &g_probe_mode) != 1)
             g_probe_mode = 0;
@@ -9494,7 +9571,7 @@ public:
          if ((++s_cfg_tick % 20) == 0)
          {
             FILE* toggle = nullptr;
-            if (fopen_s(&toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\jitter_on.txt", "r") == 0 && toggle != nullptr)
+            if (SwitchOpen(&toggle, "jitter_on.txt", "r"))
             {
                int value = 0;
                if (fscanf_s(toggle, "%d", &value) == 1)
@@ -9506,7 +9583,7 @@ public:
                fclose(toggle);
             }
             FILE* mat_toggle = nullptr;
-            if (fopen_s(&mat_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\matjit.txt", "r") == 0 && mat_toggle != nullptr)
+            if (SwitchOpen(&mat_toggle, "matjit.txt", "r"))
             {
                int mode = 0;
                float px = 1.0f;
@@ -9529,7 +9606,7 @@ public:
             // 66: jump threshold for the reference adoption, in percent. Read here so one boot can
             // A/B "2.0" against gate-off "100" while the camera is actually moving.
             FILE* jump_toggle = nullptr;
-            if (fopen_s(&jump_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\refjump.txt", "r") == 0 && jump_toggle != nullptr)
+            if (SwitchOpen(&jump_toggle, "refjump.txt", "r"))
             {
                float pct = 2.0f;
                if (fscanf_s(jump_toggle, "%f", &pct) == 1 && pct >= 0.0f)
@@ -9734,7 +9811,7 @@ public:
       if ((++s_toggle_tick % 20) == 0)
       {
          FILE* toggle = nullptr;
-         if (fopen_s(&toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\jitter_on.txt", "r") == 0 && toggle != nullptr)
+         if (SwitchOpen(&toggle, "jitter_on.txt", "r"))
          {
             int value = 1;
             if (fscanf_s(toggle, "%d", &value) == 1)
@@ -9749,7 +9826,7 @@ public:
          // A3: pixel offset on the camera matrix, picked from a file so the row/column
          // convention can be tried without a rebuild. "<mode> <px_x> <px_y>".
          FILE* sign_toggle = nullptr;
-         if (fopen_s(&sign_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\jitsign.txt", "r") == 0 && sign_toggle != nullptr)
+         if (SwitchOpen(&sign_toggle, "jitsign.txt", "r"))
          {
             int sx = 1;
             int sy = 1;
@@ -9784,7 +9861,7 @@ public:
          // 43: factor of the MV-side jitter correction, so the three shader variants can be
          // compared in one session without rebuilding the .cso.
          FILE* mv_toggle = nullptr;
-         if (fopen_s(&mv_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\mvjit.txt", "r") == 0 && mv_toggle != nullptr)
+         if (SwitchOpen(&mv_toggle, "mvjit.txt", "r"))
          {
             float factor = 1.0f;
             if (fscanf_s(mv_toggle, "%f", &factor) == 1 && factor >= -4.0f && factor <= 4.0f)
@@ -9797,7 +9874,7 @@ public:
          // instead of the readback (see StickyRefreshReference); 2 delivers from the hit table
          // (47), i.e. the sweep only runs while the table is being built. Values above 2 clamp to 2.
          FILE* sticky_toggle = nullptr;
-         if (fopen_s(&sticky_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\jitsticky.txt", "r") == 0 && sticky_toggle != nullptr)
+         if (SwitchOpen(&sticky_toggle, "jitsticky.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(sticky_toggle, "%d", &value) == 1)
@@ -9807,7 +9884,7 @@ public:
 
          // 55: hard write switch. Read after jitsticky so a run can say "table on, writes off".
          FILE* patch_off_toggle = nullptr;
-         if (fopen_s(&patch_off_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\patch_off.txt", "r") == 0 && patch_off_toggle != nullptr)
+         if (SwitchOpen(&patch_off_toggle, "patch_off.txt", "r"))
          {
             int value = 0;
             // Tracks the file both ways: the A/B flips it inside one game session, and a latch
@@ -9820,7 +9897,7 @@ public:
          // 56: tablediag. Not a behaviour switch: it only decides whether the frame boundary prints
          // the table delivery line. Two way, so it can be flipped inside one session.
          FILE* tablediag_toggle = nullptr;
-         if (fopen_s(&tablediag_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\tablediag.txt", "r") == 0 && tablediag_toggle != nullptr)
+         if (SwitchOpen(&tablediag_toggle, "tablediag.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(tablediag_toggle, "%d", &value) == 1)
@@ -9832,15 +9909,23 @@ public:
          // the path reading and recording but stop it storing. Only a debug knob: the product runs
          // with both files at 0.
          FILE* sweep_off_toggle = nullptr;
-         if (fopen_s(&sweep_off_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sweepoff.txt", "r") == 0 && sweep_off_toggle != nullptr)
+         if (SwitchOpen(&sweep_off_toggle, "sweepoff.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(sweep_off_toggle, "%d", &value) == 1)
                InterlockedExchange(&g_sweep_off, (value != 0) ? 1 : 0);
             fclose(sweep_off_toggle);
          }
+         FILE* rescan_store_toggle = nullptr;
+         if (SwitchOpen(&rescan_store_toggle, "rescanstore.txt", "r"))
+         {
+            int value = 0;
+            if (fscanf_s(rescan_store_toggle, "%d", &value) == 1)
+               InterlockedExchange(&g_rescan_store, (value != 0) ? 1 : 0);
+            fclose(rescan_store_toggle);
+         }
          FILE* deliver_off_toggle = nullptr;
-         if (fopen_s(&deliver_off_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\deliveroff.txt", "r") == 0 && deliver_off_toggle != nullptr)
+         if (SwitchOpen(&deliver_off_toggle, "deliveroff.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(deliver_off_toggle, "%d", &value) == 1)
@@ -9849,7 +9934,7 @@ public:
          }
          // 68: the sweep uses the delivery's identity (see g_sweep_tight).
          FILE* sweep_tight_toggle = nullptr;
-         if (fopen_s(&sweep_tight_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sweeptight.txt", "r") == 0 && sweep_tight_toggle != nullptr)
+         if (SwitchOpen(&sweep_tight_toggle, "sweeptight.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(sweep_tight_toggle, "%d", &value) == 1)
@@ -9858,7 +9943,7 @@ public:
          }
          // 68: the sweep as the only writer (see g_sweep_sole).
          FILE* sweep_sole_toggle = nullptr;
-         if (fopen_s(&sweep_sole_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sweepsole.txt", "r") == 0 && sweep_sole_toggle != nullptr)
+         if (SwitchOpen(&sweep_sole_toggle, "sweepsole.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(sweep_sole_toggle, "%d", &value) == 1)
@@ -9867,7 +9952,7 @@ public:
          }
          // 69: scanwin.txt / refskip.txt (see g_scan_win, g_ref_skip).
          FILE* scanwin_toggle = nullptr;
-         if (fopen_s(&scanwin_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\scanwin.txt", "r") == 0 && scanwin_toggle != nullptr)
+         if (SwitchOpen(&scanwin_toggle, "scanwin.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(scanwin_toggle, "%d", &value) == 1)
@@ -9875,7 +9960,7 @@ public:
             fclose(scanwin_toggle);
          }
          FILE* refskip_toggle = nullptr;
-         if (fopen_s(&refskip_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\refskip.txt", "r") == 0 && refskip_toggle != nullptr)
+         if (SwitchOpen(&refskip_toggle, "refskip.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(refskip_toggle, "%d", &value) == 1)
@@ -9884,7 +9969,7 @@ public:
          }
          // 68: accept a block that holds ref(frame-1) and rewrite it (see g_ref_prev_ok).
          FILE* refprev_toggle = nullptr;
-         if (fopen_s(&refprev_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\refprev.txt", "r") == 0 && refprev_toggle != nullptr)
+         if (SwitchOpen(&refprev_toggle, "refprev.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(refprev_toggle, "%d", &value) == 1)
@@ -9893,7 +9978,7 @@ public:
          }
          // 68: structural identity + in-place shift (see g_struct_id).
          FILE* struct_toggle = nullptr;
-         if (fopen_s(&struct_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\structid.txt", "r") == 0 && struct_toggle != nullptr)
+         if (SwitchOpen(&struct_toggle, "structid.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(struct_toggle, "%d", &value) == 1)
@@ -9902,19 +9987,21 @@ public:
          }
          // 67: which pass's copies the delivery is allowed to write (see StickyRtAllowed).
          FILE* rtmask_toggle = nullptr;
-         if (fopen_s(&rtmask_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\rtmask.txt", "r") == 0 && rtmask_toggle != nullptr)
+         if (SwitchOpen(&rtmask_toggle, "rtmask.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(rtmask_toggle, "%d", &value) == 1 && value >= 0 && value <= 4)
                InterlockedExchange(&g_rt_mask, value);
             fclose(rtmask_toggle);
          }
-         // 73: tabgate.txt experiment switch (see g_tab_gate). Unlike the switches above it falls
-         // back to 0 when the file is missing or unreadable, so deleting it is the product setting.
+         // 73: tabgate.txt experiment switch (see g_tab_gate). 80: the fallback is the product
+         // value 2, not 0 - the block used to hand 0 to every install without the file, so the
+         // documented default ("a standing camera writes nothing", 76 A, commit 8154a7d) never
+         // actually ran outside the developer machine. Deleting the file now means "product".
          {
-            LONG gate_value = 0;
+            LONG gate_value = 2;
             FILE* gate_toggle = nullptr;
-            if (fopen_s(&gate_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\tabgate.txt", "r") == 0 && gate_toggle != nullptr)
+            if (SwitchOpen(&gate_toggle, "tabgate.txt", "r"))
             {
                int value = 0;
                if (fscanf_s(gate_toggle, "%d", &value) == 1 && value >= 0 && value <= 2)
@@ -9929,7 +10016,7 @@ public:
          {
             LONG group_value = 1;
             FILE* group_toggle = nullptr;
-            if (fopen_s(&group_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\groupall.txt", "r") == 0 && group_toggle != nullptr)
+            if (SwitchOpen(&group_toggle, "groupall.txt", "r"))
             {
                int value = 0;
                if (fscanf_s(group_toggle, "%d", &value) == 1 && value >= 0 && value <= 1)
@@ -9940,7 +10027,7 @@ public:
          }
          // 67: keep the table's coverage monotone across rebuilds.
          FILE* union_toggle = nullptr;
-         if (fopen_s(&union_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\tableunion.txt", "r") == 0 && union_toggle != nullptr)
+         if (SwitchOpen(&union_toggle, "tableunion.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(union_toggle, "%d", &value) == 1)
@@ -9949,7 +10036,7 @@ public:
          }
          // 67: run the sweep on every map (fills the holes the table leaves inside one frame).
          FILE* sweepmap_toggle = nullptr;
-         if (fopen_s(&sweepmap_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sweepmap.txt", "r") == 0 && sweepmap_toggle != nullptr)
+         if (SwitchOpen(&sweepmap_toggle, "sweepmap.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(sweepmap_toggle, "%d", &value) == 1)
@@ -9961,7 +10048,7 @@ public:
          // missing file) disables it, so the product can A/B it inside one session like every other
          // switch here. Written both ways on purpose - see the patch_off latch of 55.
          FILE* minpct_toggle = nullptr;
-         if (fopen_s(&minpct_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\tabledeliver_minpct.txt", "r") == 0 && minpct_toggle != nullptr)
+         if (SwitchOpen(&minpct_toggle, "tabledeliver_minpct.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(minpct_toggle, "%d", &value) == 1)
@@ -9973,7 +10060,7 @@ public:
          // convention as everything else, so one boot can compare the identity band against an
          // exact match (0.001 = 1e-5) while the camera is moving.
          FILE* refeps_toggle = nullptr;
-         if (fopen_s(&refeps_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\refeps.txt", "r") == 0 && refeps_toggle != nullptr)
+         if (SwitchOpen(&refeps_toggle, "refeps.txt", "r"))
          {
             float pct = 0.1f;
             if (fscanf_s(refeps_toggle, "%f", &pct) == 1 && pct >= 0.0f)
@@ -9989,7 +10076,7 @@ public:
          // Needed as a switch because the gate is the one thing that can make a correct build
          // look like it does nothing (a standing camera never jitters).
          FILE* motion_toggle = nullptr;
-         if (fopen_s(&motion_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\jitmotion.txt", "r") == 0 && motion_toggle != nullptr)
+         if (SwitchOpen(&motion_toggle, "jitmotion.txt", "r"))
          {
             int value = 0;
             if (fscanf_s(motion_toggle, "%d", &value) == 1 && value >= 0 && value <= 2)
@@ -9998,7 +10085,7 @@ public:
          }
 
          FILE* mat_toggle = nullptr;
-         if (fopen_s(&mat_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\matjit.txt", "r") == 0 && mat_toggle != nullptr)
+         if (SwitchOpen(&mat_toggle, "matjit.txt", "r"))
          {
             int mode = 0;
             float px = 1.0f;
@@ -10110,7 +10197,7 @@ public:
             LogV2Probe();
 
          FILE* sr_toggle = nullptr;
-         if (fopen_s(&sr_toggle, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\sr_on.txt", "r") == 0 && sr_toggle != nullptr)
+         if (SwitchOpen(&sr_toggle, "sr_on.txt", "r"))
          {
             int value = 1;
             if (fscanf_s(sr_toggle, "%d", &value) == 1)
@@ -10124,7 +10211,7 @@ public:
          // Cost probe switches (see g_cam_readback / g_taa_dump).
          {
             FILE* cam_file = nullptr;
-            if (fopen_s(&cam_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\camread.txt", "r") == 0 && cam_file != nullptr)
+            if (SwitchOpen(&cam_file, "camread.txt", "r"))
             {
                int value = 1;
                if (fscanf_s(cam_file, "%d", &value) == 1)
@@ -10133,7 +10220,7 @@ public:
             }
 
             FILE* taa_file = nullptr;
-            if (fopen_s(&taa_file, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\taadump.txt", "r") == 0 && taa_file != nullptr)
+            if (SwitchOpen(&taa_file, "taadump.txt", "r"))
             {
                int value = 0;
                if (fscanf_s(taa_file, "%d", &value) == 1)
@@ -10287,7 +10374,7 @@ public:
 static void DiagLog(const char* step)
 {
    FILE* f = nullptr;
-   if (fopen_s(&f, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\dllmain_trace.txt", "a") == 0 && f != nullptr)
+   if (SwitchOpen(&f, "dllmain_trace.txt", "a"))
    {
       fprintf(f, "%s\n", step);
       fclose(f);
@@ -10297,7 +10384,7 @@ static void DiagLog(const char* step)
 static void DiagLogPtr(const char* tag, const void* ptr)
 {
    FILE* f = nullptr;
-   if (fopen_s(&f, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\dllmain_trace.txt", "a") == 0 && f != nullptr)
+   if (SwitchOpen(&f, "dllmain_trace.txt", "a"))
    {
       fprintf(f, "%s ptr=%p\n", tag, ptr);
       fclose(f);
@@ -10307,7 +10394,7 @@ static void DiagLogPtr(const char* tag, const void* ptr)
 static void DiagLogInt(const char* tag, int v)
 {
    FILE* f = nullptr;
-   if (fopen_s(&f, "C:\\Users\\da7\\dev\\luma-fw\\Binaries\\dllmain_trace.txt", "a") == 0 && f != nullptr)
+   if (SwitchOpen(&f, "dllmain_trace.txt", "a"))
    {
       fprintf(f, "%s val=%d\n", tag, v);
       fclose(f);
