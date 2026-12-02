@@ -6997,6 +6997,12 @@ static bool g_taa_dump = false;
 
 static bool g_enable_sr = true;
 
+// S3b: Binaries (game folder) noscupgrade.txt, read once in DllMain before the swapchain is
+// created. 1 leaves the game's back buffer format and colour space alone (no RGBA16F, no
+// SetColorSpace1), so the composite replacement has to encode for whatever container the game
+// asked for. Missing file = 0, i.e. the product behaviour is untouched.
+static volatile LONG g_no_swapchain_upgrade = 0;
+
 // HDR/upscale diagnostics: every early-out of RunFinalUpscale is counted so a single
 // ReShade.log line per ~4 s says whether the upscaler is alive and, if not, why.
 static volatile LONG g_up_calls = 0;
@@ -7345,15 +7351,17 @@ public:
       return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &texture));
    }
 
-   // 1x1 RGBA32F holding the display parameters the replacement composite shader needs.
+   // 3x1 RGBA32F holding the display parameters the replacement composite shader needs.
    // Returns false when it cannot be created; the shader then falls back to its defaults.
    static bool EnsureCompositeParams(ID3D11Device* device, TemplateGameDeviceData::UpscaleState& state)
    {
-      // 2x1 now: pixel 0 carries display mode / paper white / peak white, pixel 1 the picture
-      // parameters (contrast, gamma). EnsureTexture validates the size, so an older 1x1 texture
-      // is replaced rather than silently reused, and the view follows it.
+      // 3x1: pixel 0 carries display mode / paper white / peak white, pixel 1 the picture
+      // parameters (contrast, gamma), pixel 2 the encode mode for the back buffer container
+      // (S3b, only non zero when noscupgrade.txt keeps the game's own format). EnsureTexture
+      // validates the size, so an older 2x1 or 1x1 texture is replaced rather than silently
+      // reused, and the view follows it.
       ID3D11Texture2D* const previous = state.composite_params.get();
-      if (!EnsureTexture(device, state.composite_params, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 1, D3D11_BIND_SHADER_RESOURCE))
+      if (!EnsureTexture(device, state.composite_params, DXGI_FORMAT_R32G32B32A32_FLOAT, 3, 1, D3D11_BIND_SHADER_RESOURCE))
          return false;
       if (state.composite_params.get() == previous && state.composite_params_srv.get() != nullptr)
          return true;
@@ -7719,14 +7727,41 @@ public:
       // texture and writes it 1:1, so its "upscale" degenerates into a plain copy.
       ID3D11ShaderResourceView* replacement_srv = state.upscale_srv.get();
       native_device_context->PSSetShaderResources(0, 1, &replacement_srv);
-      // Display mode / paper white / peak white (pixel 0) and contrast / gamma (pixel 1) for the
-      // replacement composite shader. Magic value in w of both pixels so the shader can tell our
-      // texture from unrelated state. Refresh costs one UpdateSubresource per frame, which is why
-      // a slider change is visible immediately.
+      // Display mode / paper white / peak white (pixel 0), contrast / gamma (pixel 1) and the
+      // encode mode of the back buffer container (pixel 2) for the replacement composite shader.
+      // Magic value in w of every pixel so the shader can tell our texture from unrelated state.
+      // Refresh costs one UpdateSubresource per frame, which is why a slider change is visible
+      // immediately.
       ID3D11ShaderResourceView* params_srv = nullptr;
       if (EnsureCompositeParams(native_device, state))
       {
-         const float display_params[8] = {
+         // S3b: the back buffer is a linear float container only while the swapchain upgrade is
+         // on. With noscupgrade.txt the game keeps its own format, so the composite has to write
+         // into it the way the engine would: sRGB for an 8 bit gamma container, PQ for the 10 bit
+         // HDR10 one. sRGB view formats are encoded by the hardware already and stay at 0.
+         int encode_mode = 0;
+         if (auto sc3 = device_data.GetMainNativeSwapchain())
+         {
+            DXGI_SWAP_CHAIN_DESC sc_desc = {};
+            if (SUCCEEDED(sc3->GetDesc(&sc_desc)))
+            {
+               switch (sc_desc.BufferDesc.Format)
+               {
+               case DXGI_FORMAT_R16G16B16A16_FLOAT:      // scRGB container
+               case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:     // hardware sRGB encode
+               case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+                  encode_mode = 0;
+                  break;
+               case DXGI_FORMAT_R10G10B10A2_UNORM:       // HDR10 container
+                  encode_mode = 2;
+                  break;
+               default:                                  // R8G8B8A8_UNORM / B8G8R8A8_UNORM etc.
+                  encode_mode = 1;
+                  break;
+               }
+            }
+         }
+         const float display_params[12] = {
             (float)(int)cb_luma_global_settings.DisplayMode,
             s_hdr_paper_white,
             s_hdr_peak_white,
@@ -7734,10 +7769,16 @@ public:
             s_hdr_contrast,
             s_hdr_gamma,
             (float)s_hdr_tonemap,
+            12345.f,
+            (float)encode_mode,
+            0.f,
+            s_hdr_paper_white,
             12345.f };
+         // Row pitch 0 keeps the source tightly packed (3 pixels * 16 bytes = 48), same as the
+         // 2x1 call this replaces.
          native_device_context->UpdateSubresource(state.composite_params.get(), 0, nullptr, display_params, 0, 0);
 #if DEVELOPMENT
-         // Once per session: proves the 2x1 texture really carries the picture parameters, so a
+         // Once per session: proves the 3x1 texture really carries the picture parameters, so a
          // slider that appears dead can be told apart from a shader that ignores pixel 1.
          static bool params_logged = false;
          if (!params_logged)
@@ -9397,9 +9438,9 @@ public:
             }
             char diag_buffer[768];
             sprintf_s(diag_buffer,
-               "[Luma] DIAG: mode=%d upgrade=%d upgType=%d bb=%s cs=%d outCs=%d hdrSup=%d hdrEn=%d paper=%.0f peak=%.0f hdrPaper=%.0f hdrPeak=%.0f post=%d vanilla=%d gamma=%d gamut=%d early=%d ui=%d dispComp=%d compRan=%d pp=%d | SR calls=%ld drawn=%ld noCapture=%ld cooldown=%ld noRtv=%ld size=%ld updSet=%ld drawFail=%ld",
+               "[Luma] DIAG: mode=%d upgrade=%d upgType=%d su=%d bb=%s cs=%d outCs=%d hdrSup=%d hdrEn=%d paper=%.0f peak=%.0f hdrPaper=%.0f hdrPeak=%.0f post=%d vanilla=%d gamma=%d gamut=%d early=%d ui=%d dispComp=%d compRan=%d pp=%d | SR calls=%ld drawn=%ld noCapture=%ld cooldown=%ld noRtv=%ld size=%ld updSet=%ld drawFail=%ld",
                (int)cb_luma_global_settings.DisplayMode, (int)swapchain_upgrade_type,
-               (int)swapchain_format_upgrade_type, bb_fmt, sc_cs, out_cs,
+               (int)swapchain_format_upgrade_type, (int)g_no_swapchain_upgrade, bb_fmt, sc_cs, out_cs,
                hdr_supported_display ? 1 : 0, hdr_enabled_display ? 1 : 0,
                cb_luma_global_settings.ScenePaperWhite, cb_luma_global_settings.ScenePeakWhite,
                s_hdr_paper_white, s_hdr_peak_white,
@@ -10474,8 +10515,24 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
       // The following can be toggled in the dev settings (it generally only fully applies after changing the game's resolution).
       // Default these to "false" for the mod to not do "anything" that might cause issues with the game by default.
-      swapchain_format_upgrade_type = TextureFormatUpgradesType::AllowedEnabled;
-      swapchain_upgrade_type = SwapchainUpgradeType::scRGB;
+      // S3b: noscupgrade.txt (game folder / Binaries) opted out of taking the swapchain over. Read once here
+      // because the upgrade can only be chosen when the swapchain is created ("core.hpp" comment: it can't be
+      // switched back to None at runtime), and both variables have to move together: the copy redirection
+      // paths test "swapchain_upgrade_type > None" on their own.
+      bool no_swapchain_upgrade = false;
+      {
+         FILE* upgrade_toggle = nullptr;
+         if (SwitchOpen(&upgrade_toggle, "noscupgrade.txt", "r"))
+         {
+            int value = 0;
+            if (fscanf_s(upgrade_toggle, "%d", &value) == 1)
+               no_swapchain_upgrade = (value != 0);
+            fclose(upgrade_toggle);
+         }
+      }
+      InterlockedExchange(&g_no_swapchain_upgrade, no_swapchain_upgrade ? 1 : 0);
+      swapchain_format_upgrade_type = no_swapchain_upgrade ? TextureFormatUpgradesType::None : TextureFormatUpgradesType::AllowedEnabled;
+      swapchain_upgrade_type        = no_swapchain_upgrade ? SwapchainUpgradeType::None : SwapchainUpgradeType::scRGB;
       texture_format_upgrades_type = TextureFormatUpgradesType::AllowedEnabled;
       // Texture upgrades (8 bit unorm and 11 bit float etc to 16 bit float)
       texture_upgrade_formats = {
