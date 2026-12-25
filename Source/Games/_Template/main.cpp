@@ -52,6 +52,8 @@
 // DIAG instrumentation: one append-only log we can read after each game launch.
 // Compiled out of release builds (it costs GPU readbacks and file IO per frame).
 // ---------------------------------------------------------------------------
+#include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <intrin.h>
 #include <mutex>
@@ -65,6 +67,15 @@
 // write into Binaries keep working unchanged. A file that exists nowhere leaves the product
 // default in place, which is the same behaviour a player's install has always had.
 static char g_switch_dir_probe = 0;   // any address inside this module; never read
+
+// RC-M2: conservative negative mip LOD bias for supersampled (render scale < 1) samplers.
+// Restores texture crispness under DLSS while staying shallow enough to avoid distant moire.
+static float ComputeConservativeSrMipLodBias(float render_scale)
+{
+   if (render_scale <= 0.05f || render_scale >= 0.99f)
+      return 0.0f;
+   return std::clamp(0.5f * std::log2f(render_scale), -0.5f, 0.0f);
+}
 
 static const char* SwitchDir(void)
 {
@@ -148,6 +159,7 @@ static const char* DiagFmtName(DXGI_FORMAT fmt)
    switch (fmt)
    {
    case DXGI_FORMAT_R11G11B10_FLOAT: return "R11G11B10F";
+   case DXGI_FORMAT_R10G10B10A2_UNORM: return "R10G10B10A2";
    case DXGI_FORMAT_R16G16B16A16_FLOAT: return "RGBA16F";
    case DXGI_FORMAT_R16G16_FLOAT: return "RG16F";
    case DXGI_FORMAT_R32_FLOAT: return "R32F";
@@ -243,6 +255,44 @@ static bool ComputeMatJitDelta(float* dx, float* dy)
       return false;
    *dx = 2.0f * g_matjit_px[0] / (float)w;
    *dy = 2.0f * g_matjit_px[1] / (float)h;
+   return true;
+}
+
+// 94: Atomic per-frame jitter ring buffer published BEFORE ++g_pass_frame_id in OnPresent so
+// every worker thread unmapping during StickyTick() and DLSS see the exact same (jx, jy) for frame.
+struct FrameJitterEntry
+{
+   volatile LONG frame = -1;
+   float jx = 0.0f;
+   float jy = 0.0f;
+};
+static FrameJitterEntry g_frame_jitter[16];
+
+static inline bool GetFrameJitterPx(uint32_t frame, float& out_jx, float& out_jy)
+{
+   FrameJitterEntry& e = g_frame_jitter[frame & 15u];
+   if (InterlockedCompareExchange(&e.frame, 0, 0) == (LONG)frame)
+   {
+      MemoryBarrier();
+      out_jx = e.jx;
+      out_jy = e.jy;
+      return true;
+   }
+   out_jx = g_matjit_px[0];
+   out_jy = g_matjit_px[1];
+   return false;
+}
+
+static inline bool ComputeFrameMatJitDelta(LONG frame, float* dx, float* dy)
+{
+   const unsigned int w = (g_graph_width > 0) ? (unsigned int)g_graph_width : 0;
+   const unsigned int h = (g_graph_height > 0) ? (unsigned int)g_graph_height : 0;
+   if (w == 0 || h == 0)
+      return false;
+   float jx = 0.0f, jy = 0.0f;
+   GetFrameJitterPx((uint32_t)frame, jx, jy);
+   *dx = 2.0f * jx / (float)w;
+   *dy = 2.0f * jy / (float)h;
    return true;
 }
 
@@ -847,6 +897,32 @@ static volatile LONG s_view_hits = 0;
 static volatile LONG s_view_src_w = 0;
 static volatile LONG s_view_src_h = 0;
 
+// 86: mode 38 shifts the view projection so the upscaler history sees a sub pixel offset. With
+// sr_rate >= 1.0 the scene is already at output size and the upscaler is skipped, so the shift
+// buys nothing and costs a full sweep of the bind table per map (94: 25.5 ms vs 19.3 ms a
+// frame). forcejit.txt = 1 keeps it on for A/B.
+static volatile LONG g_force_jitter = -1;
+static volatile LONG g_sr_bypass = 0;
+
+static bool JitterForcedOff(void)
+{
+   LONG forced = g_force_jitter;
+   if (forced < 0)
+   {
+      FILE* force_fp = nullptr;
+      int force_tmp = 0;
+      forced = 0;
+      if (SwitchOpen(&force_fp, "forcejit.txt", "r"))
+      {
+         if (fscanf_s(force_fp, "%d", &force_tmp) == 1 && force_tmp != 0)
+            forced = 1;
+         fclose(force_fp);
+      }
+      InterlockedExchange(&g_force_jitter, forced);
+   }
+   return (forced == 0) && (g_sr_bypass != 0);
+}
+
 // Panel -> file. sr_rate.txt next to the game exe is what a fresh start reads (the copy under
 // Binaries is the dev fallback), so this is the only way the slider can outlive the session.
 static bool s_scale_pending = false;
@@ -887,6 +963,10 @@ static float s_hdr_gamma = 1.f;         // pow(c, 1 / gamma), 1 = off
 static int s_hdr_tonemap = 0;           // highlight curve: 0 none, 1 Reinhard, 2 ACES, 3 Hable, 4 GT
 static const char* const s_hdr_tonemap_names = "Off\0Reinhard\0ACES\0Hable\0GT\0";
 static const char* const s_hdr_config_section = "Luma HDR";
+// Frames left during which OnPresent must re-assert the HDR10 color space (and metadata) after
+// swapchain creation/resize or a display mode switch: the game calls SetColorSpace1(0) right
+// after CreateSwapChainForHwnd when its native HDR toggle is off, which would revert to SDR.
+static volatile LONG g_hdr10_sc_enforce_countdown = 0;
 
 static void WriteSrRateFile(float scale)
 {
@@ -1601,7 +1681,7 @@ static volatile LONG g_cb_map_calls = 0;
 static volatile LONG g_cb_map_hits = 0;
 
 static void TrackBigBufferMap(uint64_t handle, void* data, uint64_t offset, uint64_t size);
-static void TrackMappedBuffer(uint64_t handle, void* data, uint64_t offset, uint64_t size);
+static void TrackMappedBuffer(uint64_t handle, void* data, uint64_t offset, uint64_t size, bool write_discard = false);
 static void PatchSceneCbUpdate(const void* data, uint64_t dest_offset, uint64_t size, uint64_t handle, float dx, float dy);
 
 static bool ProbeUpdateBufferRegion(reshade::api::device* device, const void* data, reshade::api::resource dest, uint64_t dest_offset, uint64_t size)
@@ -1648,7 +1728,8 @@ static void ProbeMapBufferRegion(reshade::api::device* device, reshade::api::res
    uint64_t mapped_size = size;
    if (mapped_size == UINT64_MAX || mapped_size > buffer_size - offset)
       mapped_size = buffer_size - offset;
-   TrackMappedBuffer(resource.handle, (data != nullptr) ? *data : nullptr, offset, mapped_size);
+   const bool write_discard = (access == reshade::api::map_access::write_discard);
+   TrackMappedBuffer(resource.handle, (data != nullptr) ? *data : nullptr, offset, mapped_size, write_discard);
 #endif
 }
 
@@ -2093,6 +2174,7 @@ struct SceneCbBinding
    uint8_t p40_view = 0;       // mode 40: this window holds the TAA view matrix (cb 4..19)
    uint8_t p40_vp = 0;         // mode 40: this window holds the TAA view projection (cb 60..75)
    LONG p40_frame = -1;        // mode 40: frame the window was scored in, so it is scored once
+   uint8_t has_dsv = 0;        // Build 110: pass binds a depth-stencil view (3D depth-tested scene pass)
 };
 // Was 512. Every run so far sat exactly at the cap, so "how many blocks does a frame really
 // bind" was never measured: if the scene pass binds more than this, the camera blocks are
@@ -2127,57 +2209,63 @@ static bool IsPooledHandle(uint64_t handle)
 // Every mapped buffer, not just the eight big pools: the scene VS b0 is a per pass buffer
 // whose handle never shows up in g_big_maps (measured, see MATJIT bind ... pooled=0), and the
 // only way to reach its bytes is the pointer the engine got from Map.
-constexpr int kMappedMax = 64;
-struct MappedBuffer
+struct MappedBuf
 {
    uint64_t handle = 0;
    void* data = nullptr;    // points at the start of the mapped region, not the buffer
    uint64_t offset = 0;     // where that region starts inside the buffer
    uint64_t size = 0;       // region length in bytes
+   bool write_discard = false;
 };
-static MappedBuffer g_mapped[kMappedMax];
+static constexpr int kTlMappedMax = 32;
+static thread_local MappedBuf tl_mapped[kTlMappedMax] = {};
 static LONG g_bind_unmap_events = 0;
 static LONG g_bind_patch_count = 0;   // blocks actually written, to see the per unmap ratio
 
 // Once every bind of a pool is stamped for the frame, the remaining ~9k maps of that pool
 // in the same frame have nothing to do; this keeps the hook out of the 8 MB buffer entirely.
-struct BindHandleProgress { uint64_t handle = 0; LONG frame = -1; int total = 0; int written = 0; };
-static BindHandleProgress g_bind_progress[8];
+struct BindHandleProgress { uint64_t handle = 0; LONG frame = -1; LONG gen = -1; int total = 0; int written = 0; };
+static thread_local BindHandleProgress g_bind_progress[8];
+static volatile LONG g_bind_progress_gen = 0;
 
 // The engine maps these pools per draw, not once per frame (measured: ~10k unmaps of a bind
 // handle per frame), so the offset a bind points at is usually outside the mapped region.
 // Patching only what the region covers turns 512 offset probes per unmap into one compare.
-static void TrackMappedBuffer(uint64_t handle, void* data, uint64_t offset, uint64_t size)
+// 91: thread-local map table eliminates cross-thread pData overwrites when multiple D3D11
+// deferred-context worker threads Map(DISCARD) the same dynamic CB handle concurrently.
+static void TrackMappedBuffer(uint64_t handle, void* data, uint64_t offset, uint64_t size, bool write_discard)
 {
    if (handle == 0 || size == 0)
       return;
    int free_slot = -1;
-   for (int i = 0; i < kMappedMax; ++i)
+   for (int i = 0; i < kTlMappedMax; ++i)
    {
-      if (g_mapped[i].handle == handle)
+      if (tl_mapped[i].handle == handle)
       {
-         g_mapped[i].data = data;
-         g_mapped[i].offset = offset;
-         g_mapped[i].size = size;
+         tl_mapped[i].data = data;
+         tl_mapped[i].offset = offset;
+         tl_mapped[i].size = size;
+         tl_mapped[i].write_discard = write_discard;
          return;
       }
-      if (g_mapped[i].handle == 0 && free_slot < 0)
+      if ((tl_mapped[i].data == nullptr || tl_mapped[i].handle == 0) && free_slot < 0)
          free_slot = i;
    }
-   // Table full: recycle the slot with the oldest (smallest) size. A DISCARD map always
+   // Table full: recycle the slot with the smallest size. A DISCARD map always
    // brings a fresh pointer so a stale entry can only cost us one frame.
    int slot = free_slot;
    if (slot < 0)
    {
       slot = 0;
-      for (int i = 1; i < kMappedMax; ++i)
-         if (g_mapped[i].size < g_mapped[slot].size)
+      for (int i = 1; i < kTlMappedMax; ++i)
+         if (tl_mapped[i].size < tl_mapped[slot].size)
             slot = i;
    }
-   g_mapped[slot].handle = handle;
-   g_mapped[slot].data = data;
-   g_mapped[slot].offset = offset;
-   g_mapped[slot].size = size;
+   tl_mapped[slot].handle = handle;
+   tl_mapped[slot].data = data;
+   tl_mapped[slot].offset = offset;
+   tl_mapped[slot].size = size;
+   tl_mapped[slot].write_discard = write_discard;
 }
 
 // The per draw question "what does this draw bind as VS b0?" costs ~5 us to ask and is
@@ -2207,8 +2295,10 @@ static volatile LONG g_scene_plan_sweep = 0;     // 1 = the current frame is a f
 static LONG g_scene_plan_draws = 0;              // draws the last full sweep counted
 
 // Appends one (handle, first) to the patch list unless it is already known.
+static bool P42Selected(uint64_t rt);
+static bool P42HasSelection(void);
 static void AddSceneCbBinding(uint64_t handle, uint32_t first, uint32_t num, float vp_w, float vp_h,
-   int slot = 0, uint64_t rt0 = 0)
+   int slot = 0, uint64_t rt0 = 0, uint8_t has_dsv = 0)
 {
    const int count = g_scene_bind_count;
    if (count >= kSceneBindMax)
@@ -2219,7 +2309,15 @@ static void AddSceneCbBinding(uint64_t handle, uint32_t first, uint32_t num, flo
    for (int i = 0; i < count; ++i)
       if (g_scene_binds[i].handle == handle && g_scene_binds[i].first == first &&
          g_scene_binds[i].slot == slot)
+      {
+         if (rt0 != 0 && g_scene_binds[i].rt0 == 0)
+            g_scene_binds[i].rt0 = rt0;
+         else if (rt0 != 0 && P42HasSelection() && !P42Selected(g_scene_binds[i].rt0) && P42Selected(rt0))
+            g_scene_binds[i].rt0 = rt0;
+         if (has_dsv != 0)
+            g_scene_binds[i].has_dsv = 1;
          return;
+      }
 
    SceneCbBinding& bind = g_scene_binds[count];
    bind.handle = handle;
@@ -2227,8 +2325,10 @@ static void AddSceneCbBinding(uint64_t handle, uint32_t first, uint32_t num, flo
    bind.num = num;
    bind.slot = slot;
    bind.rt0 = rt0;
+   bind.has_dsv = has_dsv;
    bind.state = 0;
    bind.patched_frame = -1;
+   bind.p40_frame = -1;
    bind.main_pass = 0;
    bind.captured = false;
    bind.block_dirty = false;
@@ -2250,7 +2350,7 @@ static void ResetScenePlan()
 {
    g_scene_bind_count = 0;
    g_bind_patch_count = 0;
-   memset(g_bind_progress, 0, sizeof(g_bind_progress));
+   InterlockedIncrement(&g_bind_progress_gen);
    for (int i = 0; i < kScenePlanMax; ++i)
       g_scene_plan[i].valid = 0;
 }
@@ -2404,6 +2504,7 @@ static void LearnExactCbBindingSlots(ID3D11DeviceContext* ctx)
    g_scene_bind_ctx.ctx1->VSGetConstantBuffers1(0, kSlotProbeMax, cbs, firsts, nums);
 
    uint64_t rt0 = 0;
+   uint8_t has_dsv = 0;
    {
       com_ptr<ID3D11RenderTargetView> rtv;
       com_ptr<ID3D11DepthStencilView> dsv;
@@ -2414,6 +2515,7 @@ static void LearnExactCbBindingSlots(ID3D11DeviceContext* ctx)
          rtv->GetResource(&res);
          rt0 = (uint64_t)(uintptr_t)res.get();
       }
+      has_dsv = (dsv.get() != nullptr) ? 1 : 0;
    }
 
    for (int slot = 0; slot < kSlotProbeMax; ++slot)
@@ -2423,7 +2525,7 @@ static void LearnExactCbBindingSlots(ID3D11DeviceContext* ctx)
          continue;
       if (nums[slot] != 0 && (g_matjit_slot_filter < 0 || slot == g_matjit_slot_filter))
          AddSceneCbBinding((uint64_t)(uintptr_t)cb, firsts[slot], nums[slot], vp.Width, vp.Height,
-            slot, rt0);
+            slot, rt0, has_dsv);
       cb->Release();
    }
 }
@@ -3729,47 +3831,194 @@ static float RefMaxDelta(const float* a, const float* b)
    return worst;
 }
 
+static bool IsValidViewProj(const float* m)
+{
+   for (int i = 0; i < 16; ++i)
+   {
+      if (!std::isfinite(m[i]) || fabsf(m[i]) >= 1e6f)
+         return false;
+   }
+   const float c0x = m[0], c0y = m[4], c0z = m[8];
+   const float c1x = m[1], c1y = m[5], c1z = m[9];
+   const float c2x = m[2], c2y = m[6], c2z = m[10];
+   const float c3x = m[3], c3y = m[7], c3z = m[11];
+
+   const float l0 = sqrtf(c0x * c0x + c0y * c0y + c0z * c0z);
+   const float l1 = sqrtf(c1x * c1x + c1y * c1y + c1z * c1z);
+   const float l3 = sqrtf(c3x * c3x + c3y * c3y + c3z * c3z);
+   if (l3 < 0.95f || l3 > 1.05f)
+      return false;
+   if (l0 < 0.2f || l0 > 25.0f || l1 < 0.2f || l1 > 25.0f)
+      return false;
+
+   const float d01 = fabsf(c0x * c1x + c0y * c1y + c0z * c1z) / (l0 * l1);
+   const float d03 = fabsf(c0x * c3x + c0y * c3y + c0z * c3z) / (l0 * l3);
+   const float d13 = fabsf(c1x * c3x + c1y * c3y + c1z * c3z) / (l1 * l3);
+   if (d01 >= 0.03f || d03 >= 0.03f || d13 >= 0.03f)
+      return false;
+
+   const float proj23 = (c2x * c3x + c2y * c3y + c2z * c3z) / (l3 * l3);
+   if (fabsf(proj23) < 0.90f || fabsf(proj23) > 1.10f)
+      return false;
+   const float rx = c2x - proj23 * c3x;
+   const float ry = c2y - proj23 * c3y;
+   const float rz = c2z - proj23 * c3z;
+   if (rx * rx + ry * ry + rz * rz >= 0.04f * 0.04f)
+      return false;
+
+   const float near_d = fabsf(m[14] - m[15]);
+   if (near_d < 0.002f || near_d > 20.0f)
+      return false;
+   return true;
+}
+
+static void UnjitterViewProj(float m[16], float* out_dx = nullptr, float* out_dy = nullptr)
+{
+   const float l3sq = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+   if (l3sq < 0.5f)
+   {
+      if (out_dx) *out_dx = 0.0f;
+      if (out_dy) *out_dy = 0.0f;
+      return;
+   }
+   const float dx_in = (m[0] * m[3] + m[4] * m[7] + m[8] * m[11]) / l3sq;
+   const float dy_in = (m[1] * m[3] + m[5] * m[7] + m[9] * m[11]) / l3sq;
+   if (out_dx) *out_dx = dx_in;
+   if (out_dy) *out_dy = dy_in;
+   if (fabsf(dx_in) > 1e-7f || fabsf(dy_in) > 1e-7f)
+   {
+      for (int r = 0; r < 4; ++r)
+      {
+         m[r * 4 + 0] -= dx_in * m[r * 4 + 3];
+         m[r * 4 + 1] -= dy_in * m[r * 4 + 3];
+      }
+   }
+}
+
+static bool ViewProjContinuous(const float* a, const float* b)
+{
+   const float c0ax = a[0], c0ay = a[4], c0az = a[8];
+   const float c1ax = a[1], c1ay = a[5], c1az = a[9];
+   const float c3ax = a[3], c3ay = a[7], c3az = a[11];
+   const float c0bx = b[0], c0by = b[4], c0bz = b[8];
+   const float c1bx = b[1], c1by = b[5], c1bz = b[9];
+   const float c3bx = b[3], c3by = b[7], c3bz = b[11];
+
+   const float l0a = sqrtf(c0ax * c0ax + c0ay * c0ay + c0az * c0az);
+   const float l1a = sqrtf(c1ax * c1ax + c1ay * c1ay + c1az * c1az);
+   const float l3a = sqrtf(c3ax * c3ax + c3ay * c3ay + c3az * c3az);
+   const float l0b = sqrtf(c0bx * c0bx + c0by * c0by + c0bz * c0bz);
+   const float l1b = sqrtf(c1bx * c1bx + c1by * c1by + c1bz * c1bz);
+   const float l3b = sqrtf(c3bx * c3bx + c3by * c3by + c3bz * c3bz);
+
+   const float near_a = fabsf(a[14] - a[15]);
+   const float near_b = fabsf(b[14] - b[15]);
+   if (fabsf(l0a - l0b) / l0b > 0.02f || fabsf(l1a - l1b) / l1b > 0.02f ||
+       fabsf(near_a - near_b) / near_b > 0.05f)
+      return false;
+
+   const float d0 = (c0ax * c0bx + c0ay * c0by + c0az * c0bz) / (l0a * l0b);
+   const float d1 = (c1ax * c1bx + c1ay * c1by + c1az * c1bz) / (l1a * l1b);
+   const float d3 = (c3ax * c3bx + c3ay * c3by + c3az * c3bz) / (l3a * l3b);
+   const float dmin = (d0 < d1) ? ((d0 < d3) ? d0 : d3) : ((d1 < d3) ? d1 : d3);
+   return dmin >= 0.50f;
+}
+
+static bool SameCameraIntrinsics(const float a[16], const float b[16])
+{
+   const float c0ax = a[0], c0ay = a[4], c0az = a[8];
+   const float c1ax = a[1], c1ay = a[5], c1az = a[9];
+   const float c0bx = b[0], c0by = b[4], c0bz = b[8];
+   const float c1bx = b[1], c1by = b[5], c1bz = b[9];
+
+   const float l0a = sqrtf(c0ax * c0ax + c0ay * c0ay + c0az * c0az);
+   const float l1a = sqrtf(c1ax * c1ax + c1ay * c1ay + c1az * c1az);
+   const float l0b = sqrtf(c0bx * c0bx + c0by * c0by + c0bz * c0bz);
+   const float l1b = sqrtf(c1bx * c1bx + c1by * c1by + c1bz * c1bz);
+
+   const float near_a = fabsf(a[14] - a[15]);
+   const float near_b = fabsf(b[14] - b[15]);
+   return fabsf(l0a - l0b) <= 0.015f * l0b &&
+          fabsf(l1a - l1b) <= 0.015f * l1b &&
+          fabsf(near_a - near_b) <= 0.03f * near_b;
+}
+
+static void RecordJitHist(const float m[16]);
+
+static volatile LONG g_jit_ref_adopt_lock = 0;
+
 // Publishes the candidate unless it is an unconfirmed jump. g_taa_cb window 60 is kept in sync
 // for the diagnostics and the ref37/38 sweeps that still print it.
 static bool AdoptJitRef(const float* cand, LONG frame)
 {
+   float ucand[16];
+   memcpy(ucand, cand, sizeof(ucand));
+   if (!IsValidViewProj(ucand))
+      return false;
+   float dx_in = 0.0f, dy_in = 0.0f;
+   UnjitterViewProj(ucand, &dx_in, &dy_in);
+   if (fabsf(dx_in) > 0.01f || fabsf(dy_in) > 0.01f)
+      return false;
    if (g_taa_cb_len >= kRefWindow + 16)
    {
       float prev[16];
       SnapshotJitRef(prev);
-      const float d = RefMaxDelta(cand, prev);
+      if (IsValidViewProj(prev))
       {
-         const int b = (d <= 0.005f) ? 0 : (d <= 0.02f) ? 1 : (d <= 0.05f) ? 2
-                     : (d <= 0.20f) ? 3 : (d <= 0.50f) ? 4 : 5;
-         InterlockedIncrement(&g_jit_ref_dhist[b]);
-      }
-      const float jump_pct = (float)g_jit_ref_jump_x1e4 * 1e-4f;
-      if (d > jump_pct)
-      {
-         float pending[16];
-         const bool have_pending = (g_jit_ref_pending_valid != 0);
-         if (have_pending)
-            memcpy(pending, g_jit_ref_pending, 64);
-         // Confirmation has to come from a later frame: several maps of one frame can all adopt
-         // the same wrong block, and those must not count as two independent witnesses.
-         const bool later_frame = (frame != (LONG)g_jit_ref_pending_frame);
-         if (!have_pending || !later_frame || RefMaxDelta(cand, pending) > jump_pct)
+         const float d = RefMaxDelta(ucand, prev);
          {
-            memcpy(g_jit_ref_pending, cand, 64);
-            InterlockedExchange(&g_jit_ref_pending_frame, frame);
-            InterlockedExchange(&g_jit_ref_pending_valid, 1);
-            InterlockedIncrement(&g_jit_ref_refused);
-            InterlockedIncrement(&g_shit_rj_f);
-            return false;   // keep the live reference; the next frame decides
+            const int b = (d <= 0.005f) ? 0 : (d <= 0.02f) ? 1 : (d <= 0.05f) ? 2
+                        : (d <= 0.20f) ? 3 : (d <= 0.50f) ? 4 : 5;
+            InterlockedIncrement(&g_jit_ref_dhist[b]);
          }
-         InterlockedIncrement(&g_jit_ref_jumps);
-         InterlockedIncrement(&g_shit_jp_f);
+         const float jump_pct = (float)g_jit_ref_jump_x1e4 * 1e-4f;
+         if (d > jump_pct && !ViewProjContinuous(ucand, prev))
+         {
+            while (InterlockedCompareExchange(&g_jit_ref_adopt_lock, 1, 0) != 0)
+               YieldProcessor();
+            const bool have_pending = (g_jit_ref_pending_valid != 0);
+            // Confirmation has to come from a later frame: several maps of one frame can all adopt
+            // the same wrong block, and those must not count as two independent witnesses.
+            const bool later_frame = (frame != (LONG)g_jit_ref_pending_frame);
+            const bool confirmed = have_pending && later_frame &&
+               (RefMaxDelta(ucand, g_jit_ref_pending) <= jump_pct || ViewProjContinuous(ucand, g_jit_ref_pending));
+            if (!confirmed)
+            {
+               if (have_pending && !later_frame && RefMaxDelta(ucand, g_jit_ref_pending) <= 0.005f)
+               {
+                  InterlockedExchange(&g_jit_ref_adopt_lock, 0);
+                  return false;
+               }
+               memcpy(g_jit_ref_pending, ucand, 64);
+               InterlockedExchange(&g_jit_ref_pending_frame, frame);
+               InterlockedExchange(&g_jit_ref_pending_valid, 1);
+               MemoryBarrier();
+               InterlockedExchange(&g_jit_ref_adopt_lock, 0);
+               InterlockedIncrement(&g_jit_ref_refused);
+               InterlockedIncrement(&g_shit_rj_f);
+               return false;   // keep the live reference; the next frame decides
+            }
+            InterlockedExchange(&g_jit_ref_pending_valid, 0);
+            MemoryBarrier();
+            InterlockedExchange(&g_jit_ref_adopt_lock, 0);
+            InterlockedIncrement(&g_jit_ref_jumps);
+            InterlockedIncrement(&g_shit_jp_f);
+         }
+         else if (g_jit_ref_pending_valid != 0)
+         {
+            while (InterlockedCompareExchange(&g_jit_ref_adopt_lock, 1, 0) != 0)
+               YieldProcessor();
+            InterlockedExchange(&g_jit_ref_pending_valid, 0);
+            MemoryBarrier();
+            InterlockedExchange(&g_jit_ref_adopt_lock, 0);
+         }
+         if (d > 1e-4f)
+            RecordJitHist(prev);
       }
-      InterlockedExchange(&g_jit_ref_pending_valid, 0);
    }
    InterlockedIncrement(&g_shit_ad_f);
-   memcpy(&g_taa_cb[kRefWindow], cand, 64);
-   PublishJitRef(cand);
+   memcpy(&g_taa_cb[kRefWindow], ucand, 64);
+   PublishJitRef(ucand);
    if (g_taa_cb_len < kRefWindow + 16)
       InterlockedExchange(&g_taa_cb_len, kTaaCbMax);
    return true;
@@ -3808,6 +4057,7 @@ static volatile LONG  g_sticky_staged = 0;        // entries recorded in the cur
 static volatile LONG  g_sticky_ident_frames = 0;  // window frames that produced a record
 static volatile LONG  g_sticky_identify = 0;      // 1 = identification window open
 static volatile LONG  g_sticky_deadline = 0;      // window closes at this frame
+static volatile LONG  g_deadline_extended = 0;    // 86: scan budget extensions of this window
 static volatile LONG  g_sticky_attempt_frame = -100000;
 static volatile LONG  g_cam_moved_frame = -1000;  // last frame the camera matrix changed
 static volatile LONG  g_cam_readback_forced = 0;  // identification needs the reference matrix
@@ -3822,6 +4072,97 @@ static volatile LONG  g_sticky_samples = 0;       // fresh samples this period
 // Motion gate input: the frame's reference matrix (g_taa_cb window 60) versus the previous frame's.
 static float g_jit_prev_ref[16] = {};
 static volatile LONG g_jit_prev_valid = 0;
+// 94: recent unjittered camera VP history (>5 s at 60 FPS) so dormant VP(N-k)
+// ring-buffer slots during camera rotation are filtered out as zombies in HandleRefreshRef.
+// 105: doubled 256 -> 512 and paired with a permanent abnormal-frame blacklist.
+static constexpr int kJitHistMax = 512;
+static float g_jit_hist[kJitHistMax][16] = {};
+static LONG g_jit_hist_count = 0;
+static LONG g_jit_hist_head = 0;
+static constexpr int kBadJitHistMax = 128;
+static float g_bad_vp_hist[kBadJitHistMax][16] = {};
+static LONG g_bad_vp_hist_count = 0;
+static LONG g_bad_vp_hist_head = 0;
+static volatile LONG g_jit_hist_lock = 0;
+
+static void PushJitHist(const float m[16])
+{
+   while (InterlockedCompareExchange(&g_jit_hist_lock, 1, 0) != 0)
+      YieldProcessor();
+   bool dup = false;
+   if (g_jit_hist_count > 0)
+   {
+      const LONG last = (g_jit_hist_head + kJitHistMax - 1) % kJitHistMax;
+      if (RefMaxDelta(m, g_jit_hist[last]) <= 1e-4f)
+         dup = true;
+   }
+   if (!dup)
+   {
+      memcpy(g_jit_hist[g_jit_hist_head], m, 64);
+      g_jit_hist_head = (g_jit_hist_head + 1) % kJitHistMax;
+      if (g_jit_hist_count < kJitHistMax)
+         ++g_jit_hist_count;
+   }
+   MemoryBarrier();
+   InterlockedExchange(&g_jit_hist_lock, 0);
+}
+
+static void PushBadVpHist(const float m[16])
+{
+   while (InterlockedCompareExchange(&g_jit_hist_lock, 1, 0) != 0)
+      YieldProcessor();
+   bool dup = false;
+   if (g_bad_vp_hist_count > 0)
+   {
+      const LONG last = (g_bad_vp_hist_head + kBadJitHistMax - 1) % kBadJitHistMax;
+      if (RefMaxDelta(m, g_bad_vp_hist[last]) <= 1e-4f)
+         dup = true;
+   }
+   if (!dup)
+   {
+      memcpy(g_bad_vp_hist[g_bad_vp_hist_head], m, 64);
+      g_bad_vp_hist_head = (g_bad_vp_hist_head + 1) % kBadJitHistMax;
+      if (g_bad_vp_hist_count < kBadJitHistMax)
+         ++g_bad_vp_hist_count;
+   }
+   MemoryBarrier();
+   InterlockedExchange(&g_jit_hist_lock, 0);
+}
+
+static void RecordJitHist(const float m[16])
+{
+   PushJitHist(m);
+}
+
+static bool MatchesJitHist(const float can[16], float eps)
+{
+   static thread_local float snap[kJitHistMax][16];
+   static thread_local float bad_snap[kBadJitHistMax][16];
+   LONG count = 0;
+   LONG bad_count = 0;
+   while (InterlockedCompareExchange(&g_jit_hist_lock, 1, 0) != 0)
+      YieldProcessor();
+   count = (g_jit_hist_count <= kJitHistMax) ? g_jit_hist_count : kJitHistMax;
+   if (count > 0)
+      memcpy(snap, g_jit_hist, (size_t)count * 64u);
+   bad_count = (g_bad_vp_hist_count <= kBadJitHistMax) ? g_bad_vp_hist_count : kBadJitHistMax;
+   if (bad_count > 0)
+      memcpy(bad_snap, g_bad_vp_hist, (size_t)bad_count * 64u);
+   InterlockedExchange(&g_jit_hist_lock, 0);
+   for (LONG k = 0; k < count; ++k)
+   {
+      if (RefMaxDelta(can, snap[k]) <= eps)
+         return true;
+   }
+   for (LONG k = 0; k < bad_count; ++k)
+   {
+      if (RefMaxDelta(can, bad_snap[k]) <= eps)
+         return true;
+   }
+   if (g_jit_prev_valid != 0 && RefMaxDelta(can, g_jit_prev_ref) <= eps)
+      return true;
+   return false;
+}
 static volatile LONG  g_sticky_moved_events = 0;  // of those, how many reported motion
 static volatile LONG  g_sticky_writes = 0;
 static volatile LONG  g_sticky_regions = 0;   // unmap calls that saw the sticky path
@@ -3860,6 +4201,17 @@ constexpr LONG  kStickyDeadFrames   = 120;   // no entry covered for this long =
 constexpr LONG  kStickyRescanFrames = 3600;  // fallback rescan period (60: 1200 -> 3600; 2400 measured worse, reason=4 fired every ~50 s anyway)
 constexpr LONG  kStickyMissPct      = 20;    // rebuild above this miss rate per window (60: 15 -> 20; two sessions in the same scene drifted to 16-17%, so 15 was firing on noise. Rebuild does not fix content miss, it only costs 4 frames)
 
+constexpr int   kStickyHandlesMax   = 64;    // Build 105: max distinct handles (32 -> 64)
+
+struct StickyHandleInfo
+{
+   uint64_t handle;
+   uint64_t rt0;
+   uint8_t  transposed;
+   uint8_t  rt_slot; // 0 for g_shit_rt[0], 1 for g_shit_rt[1], 2 for g_shit_rt[2], 3 for other
+   uint32_t max_off; // Build 95: max committed offset for this handle
+};
+
 struct StickyHit
 {
    uint64_t handle;
@@ -3874,9 +4226,37 @@ struct StickyHit
 struct StickyTable
 {
    volatile LONG n;
+   LONG handle_count;
+   StickyHandleInfo handles[kStickyHandlesMax];
    StickyHit e[kStickyTableMax];
 };
+static volatile LONG g_sticky_ref_lock = 0;           // Build 93: serializes ref adoption across worker threads
+static volatile LONG g_shit_hdl_rt_wr[4] = {};        // Build 93: per-frame handle-level writes by rt_slot
+static volatile LONG64 g_shit_hdl_seen = 0;          // Build 105: per-frame handle liveness bitmask (bits 0..63)
+static volatile LONG64 g_shit_hdl_seen_prev = 0;     // Build 105: previous frame's handle liveness bitmask (2-frame parity)
+static volatile LONG g_hdl_max_off[kStickyHandlesMax] = {};       // Build 95: monotonic max offset per handle
+static volatile LONG g_hdl_logged_commit[kStickyHandlesMax] = {}; // Build 95: one-shot reg_sz log per commit per handle
+static volatile LONG g_ref_hdl_frame[kStickyHandlesMax] = {};      // Build 104: per-handle per-frame refresh throttle
+static volatile LONG g_ref_hdl_tries[kStickyHandlesMax] = {};      // Build 104: HandleRefreshRef calls this frame
+// 101: dynamically allocated overflow CB pool handle discovery (4 MB chunked dynamic CB pool).
+struct OverflowHandleCand {
+   uint64_t handle;
+   uint64_t rt0;
+   uint8_t  rt_slot;
+   uint8_t  pad[7];
+};
+static constexpr int kOverflowCandMax = 64;
+static OverflowHandleCand g_ovf_cands[kOverflowCandMax] = {};
+static volatile LONG g_ovf_cand_count = 0;
+static volatile LONG g_ovf_cand_lock = 0;
+static volatile LONG g_ovf_append_lock = 0;
+static volatile LONG g_ovf_watch_until = 0;
+static volatile LONG g_ovf_last_trigger = -1000;
+static volatile LONG64 g_ovf_probed_mask = 0;
+// 102: base handle count published by StickyTableCommit; handles at idx >= base are delivery-only.
+static volatile LONG g_ovf_base_handle_count = 0;
 static StickyTable g_shit_scan;                       // scan window only, appended by the sweep
+static volatile LONG g_shit_scan_lock = 0;            // guards g_shit_scan dedupe/reset/commit
 static StickyTable g_shit_buf[kStickyTableBuffers];   // published tables
 static int g_shit_buf_next = 0;                       // frame boundary only
 static PVOID volatile g_shit_pub = nullptr;           // the published table, null while scanning
@@ -3895,6 +4275,8 @@ static volatile LONG64 g_shit_covered = 0;            // table entries a map cov
 static volatile LONG64 g_shit_miss = 0;               // of those, bytes were neither ref nor ref+shift
 static volatile LONG64 g_shit_already = 0;            // of those, already carrying this frame's shift
 static volatile LONG64 g_shit_writes = 0;             // blocks written from the table (lifetime)
+// 92/95: per-frame ring buffer of geometry jitter writes so OnPresent reset of next_frame never races cur_frame.
+static volatile LONG   g_frame_geom_jit_writes[16] = {};
 // The rebuild trigger must only look at what the table did since it was published, so the ratio
 // gets its own counters, reset by StickyTableCommit. Mixing in the lifetime totals (or the
 // reference refresh, which covers entries without ever delivering) is what pinned miss/cov at
@@ -3916,6 +4298,7 @@ static volatile LONG g_shit_ref_unconfirmed = 0;      // frames the reference co
 static volatile LONG g_shit_miss_tick = 0;            // frame boundary only: 240 frame window clock
 #define kShitSeenWords ((kStickyTableMax + 31) / 32)
 static volatile LONG g_shit_seen[kShitSeenWords];      // entries covered in the current frame
+static volatile LONG g_shit_seen_prev[kShitSeenWords]; // 92: previous frame's seen bitmap (2-frame double-buffered parity)
 // 56: tablediag ("what does a black frame write that a healthy one does not"). The delivery runs on
 // the recording threads and the frame boundary is one thread, so the per-frame evidence is a bitmap
 // (one bit per published entry, set by the delivery that actually wrote the block) plus two
@@ -4117,6 +4500,11 @@ static float g_ident_best[5] = {1e9f, 1e9f, 1e9f, 1e9f, 1e9f};
 static volatile LONG g_ident_probe_n = 0;           // entries of g_ident_best in use
 static volatile LONG g_ident_probe_blocks = 0;      // blocks scored in the window
 static volatile LONG g_ident_probe_p42drop = 0;     // passed the gate, dropped by P42Selected
+static volatile LONG64 g_ident_probe_p42drop_rt = 0;  // first non-zero rt0 dropped by P42Selected
+static volatile LONG g_ident_peak_binds = 0;
+static uint64_t g_p42_big[8] = {};        // every pass the report counts as "heavy"
+static int g_p42_big_n = 0;
+static volatile LONG g_p42_rescan_reset = 0;
 static float g_ident_ref_ok[16] = {};               // reference of the last table a commit accepted
 static volatile LONG g_ident_ref_ok_valid = 0;
 
@@ -4127,11 +4515,12 @@ static void IdentProbeReset(void)
    InterlockedExchange(&g_ident_probe_n, 0);
    InterlockedExchange(&g_ident_probe_blocks, 0);
    InterlockedExchange(&g_ident_probe_p42drop, 0);
+   InterlockedExchange64(&g_ident_probe_p42drop_rt, 0);
+   InterlockedExchange(&g_ident_peak_binds, 0);
 }
 
 static void IdentProbeScore(float good)
 {
-   InterlockedIncrement(&g_ident_probe_blocks);
    if (good >= g_ident_best[4])
       return;
    const LONG n = g_ident_probe_n;
@@ -4173,17 +4562,21 @@ static void StickyLogIdentFail(LONG scan, LONG fails)
             dev = d;
       }
    }
-   char line[640];
+   char line[768];
    sprintf_s(line,
       "[Luma] SR: identfail scan=%ld fails=%ld len=%ld cam=%ld binds=%d blk=%ld p42drop=%ld refdev=%.5f "
-      "best=%.5f,%.5f,%.5f,%.5f,%.5f ref=%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
+      "best=%.5f,%.5f,%.5f,%.5f,%.5f ref=%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f "
+      "drop_rt=%llX big=%d(%llX,%llX)",
       (long)scan, (long)fails, (long)g_taa_cb_len, (long)g_taa_cam_valid, g_scene_bind_count,
       (long)g_ident_probe_blocks, (long)g_ident_probe_p42drop, dev,
       g_ident_best[0], g_ident_best[1], g_ident_best[2], g_ident_best[3], g_ident_best[4],
       g_taa_cb[kRefWindow + 0], g_taa_cb[kRefWindow + 1], g_taa_cb[kRefWindow + 2], g_taa_cb[kRefWindow + 3],
       g_taa_cb[kRefWindow + 4], g_taa_cb[kRefWindow + 5], g_taa_cb[kRefWindow + 6], g_taa_cb[kRefWindow + 7],
       g_taa_cb[kRefWindow + 8], g_taa_cb[kRefWindow + 9], g_taa_cb[kRefWindow + 10], g_taa_cb[kRefWindow + 11],
-      g_taa_cb[kRefWindow + 12], g_taa_cb[kRefWindow + 13], g_taa_cb[kRefWindow + 14], g_taa_cb[kRefWindow + 15]);
+      g_taa_cb[kRefWindow + 12], g_taa_cb[kRefWindow + 13], g_taa_cb[kRefWindow + 14], g_taa_cb[kRefWindow + 15],
+      (unsigned long long)g_ident_probe_p42drop_rt, g_p42_big_n,
+      (unsigned long long)g_p42_big[0],
+      (unsigned long long)((g_p42_big_n > 1) ? g_p42_big[1] : 0ull));
    reshade::log::message(reshade::log::level::info, line);
 }
 
@@ -4239,8 +4632,6 @@ static bool g_p42_pair_big = false;
 static bool g_p42_all = false;
 static uint64_t g_p42_sel[8] = {};        // the single selected pass
 static int g_p42_sel_n = 0;
-static uint64_t g_p42_big[8] = {};        // every pass the report counts as "heavy"
-static int g_p42_big_n = 0;
 
 static bool P42Selected(uint64_t rt)
 {
@@ -4257,6 +4648,11 @@ static bool P42Selected(uint64_t rt)
    return false;
 }
 
+static bool P42HasSelection(void)
+{
+   return g_p42_pair_big ? (g_p42_big_n > 0) : (g_p42_sel_n > 0);
+}
+
 // DLSS is told the jitter in pixels and compensates for it, so the sign of the shift has to match
 // its convention exactly; the wrong one turns the accumulation into blur instead of detail. The
 // direction is measured, not derived: jitsign.txt = 1 negates both axes, 2 negates x only.
@@ -4268,9 +4664,8 @@ static void ApplyRefSign(float* dx, float* dy)
    *dy *= g_ref_sign[1];
 }
 
-// Writes the shifted copy of "ref" into "out", in the orientation the pool stores it
-// (transposed or not). ref may be given in either orientation, so the same formula serves the
-// TAA reference (always canonical) and a sticky block (raw pool bytes).
+// Writes the shifted copy of canonical "ref" (v*M: col 0 = X, col 1 = Y, col 2 = Z, col 3 = W)
+// into "out", in the orientation the pool stores it (transposed or not).
 static void BuildShiftedRef(const float* ref, float* out, bool transposed, float dx, float dy)
 {
    ApplyRefSign(&dx, &dy);
@@ -4280,31 +4675,26 @@ static void BuildShiftedRef(const float* ref, float* out, bool transposed, float
       dx = dy;
       dy = t;
    }
-   // Built from the reference matrix, not from what the pool currently holds. With a constant
-   // offset the two are the same, but the jitter changes dx every frame, and "current + dx" would
-   // then accumulate last frame's shift on top of this frame's. The block is a copy of the
-   // reference (score 0.000000 in practice), so the absolute form is also the exact one.
-   float c[16];
-   for (int r = 0; r < 4; ++r)
-      for (int col = 0; col < 4; ++col)
-         c[r * 4 + col] = transposed ? ref[col * 4 + r] : ref[r * 4 + col];
+   // Built from the canonical reference matrix, not from what the pool currently holds. With a
+   // constant offset the two are the same, but the jitter changes dx every frame, and
+   // "current + dx" would then accumulate last frame's shift on top of this frame's.
    float shifted[16];
-   memcpy(shifted, c, 64);
+   memcpy(shifted, ref, 64);
    if (g_ref_column_shift)
    {
       // v*M: clip x is column 0, w is column 3.
       for (int r = 0; r < 4; ++r)
       {
-         shifted[r * 4 + 0] += dx * c[r * 4 + 3];
-         shifted[r * 4 + 1] += dy * c[r * 4 + 3];
+         shifted[r * 4 + 0] += dx * ref[r * 4 + 3];
+         shifted[r * 4 + 1] += dy * ref[r * 4 + 3];
       }
    }
    else
    {
       for (int col = 0; col < 4; ++col)
       {
-         shifted[0 * 4 + col] += dx * c[12 + col];
-         shifted[4 + col] += dy * c[12 + col];
+         shifted[0 * 4 + col] += dx * ref[12 + col];
+         shifted[4 + col] += dy * ref[12 + col];
       }
    }
    for (int r = 0; r < 4; ++r)
@@ -4434,25 +4824,22 @@ static bool RefAlreadyShifted(const float* ref, const float* m, bool transposed,
       dx = dy;
       dy = t;
    }
-   float c[16];
-   for (int i = 0; i < 16; ++i)
-      c[i] = transposed ? ref[(i % 4) * 4 + (i / 4)] : ref[i];
    float out[16];
-   memcpy(out, c, 64);
+   memcpy(out, ref, 64);
    if (g_ref_column_shift)
    {
       for (int r = 0; r < 4; ++r)
       {
-         out[r * 4 + 0] += dx * c[r * 4 + 3];
-         out[r * 4 + 1] += dy * c[r * 4 + 3];
+         out[r * 4 + 0] += dx * ref[r * 4 + 3];
+         out[r * 4 + 1] += dy * ref[r * 4 + 3];
       }
    }
    else
    {
       for (int col = 0; col < 4; ++col)
       {
-         out[0 * 4 + col] += dx * c[12 + col];
-         out[4 + col] += dy * c[12 + col];
+         out[0 * 4 + col] += dx * ref[12 + col];
+         out[4 + col] += dy * ref[12 + col];
       }
    }
    for (int r = 0; r < 4; ++r)
@@ -4544,6 +4931,53 @@ static LONG g_ref38_flipped = 0;
 static LONG g_ref38_hits = 0;
 static LONG g_ref38_written = 0;
 
+// 86: per frame budget for the mode 38 sweep, and the cheap prefilter (fastskip.txt, on by
+// default: it changes no verdict, see ScanPrefilterRejects). One 4K identify window scored
+// 1.7e8 blocks - every map of the pool re-scored every bind entry - and blocked the main
+// thread for the whole window.
+static constexpr LONG   kMaxScanBlkIdentify = 524288;
+static constexpr double kMaxScanMsIdentify  = 8.0;
+static constexpr LONG   kMaxScanBlkSteady   = 262144;
+static constexpr double kMaxScanMsSteady    = 1.5;
+static volatile LONG   g_scan_budget_frame = -1;
+static volatile LONG   g_scan_blk_frame = 0;
+static volatile LONG   g_scan_roll_lock = 0;
+static LARGE_INTEGER   s_scan_freq = {};
+static volatile LONG   g_scan_budget_stop = 0;
+static volatile LONG   g_scan_trunc_frame = -1;
+static volatile LONG   g_scan_budget_hits = 0;
+static volatile LONG   g_scan_fastskip_drops = 0;
+static volatile LONG   g_scan_fastskip = -1;  // fastskip.txt = 0 turns the prefilter off (-1 = not read yet)
+static volatile LONG   g_scan_bind_cursor = 0;
+
+// A matching block is within 1e-3 of the reference on every element, and the gate also needs
+// the other orientation to be 2e-2 away, so the four diagonal elements - the only ones a
+// transpose leaves in place - are a free necessary condition for both orientations. Rejecting
+// on them can only drop blocks that would have failed the gate anyway.
+static bool ScanPrefilterRejects(const float* m, const float* ref)
+{
+   for (int i = 0; i < 16; i += 5)
+   {
+      const float v = m[i];
+      if (v != v || fabsf(v) > 1e12f)
+         return true;
+      const float r = ref[i];
+      const float scale = (fabsf(r) > 1.0f) ? fabsf(r) : 1.0f;
+      if (fabsf(v - r) / scale > 0.02f)
+         return true;
+   }
+   return false;
+}
+
+// 98: Mode 40 hit table, declared before PatchSceneCbRef38Window because mode 38 feeds it for
+// instant p42 promotion. g_p40_rt_lock serialises access across unmap threads.
+static volatile LONG g_p40_rt_lock = 0;
+static uint64_t g_p40_hit_rt[8] = {};
+static LONG g_p40_hit_rt_cnt[8] = {};
+static int g_p40_hit_rt_n = 0;
+static uint8_t g_p40_hit_rt_dsv[8] = {};
+static LONG g_p40_warm_frames = 0;
+
 static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t region_size,
    uint64_t handle, float dx, float dy)
 {
@@ -4551,11 +4985,95 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
    // picture is clean without the jitter also being zero.
    if (g_patch_off != 0)
       return 0;
+   if (JitterForcedOff())
+      return 0;
    // px == 0 means "leave the image alone". Writing then can only damage engine state.
    if (dx == 0.0f && dy == 0.0f)
       return 0;
    if (g_taa_cb_len < kRefWindow + 16)
       return 0;
+
+   // 86/90: the budget is per frame using each thread's actual CPU time inside
+   // PatchSceneCbRef38Window (zero inter-call frame time, zero cross-thread inflation).
+   // Stop is sticky for the rest of the frame.
+   const LONG scan_frame = g_pass_frame_id;
+   const bool scan_ident = (g_sticky_identify != 0);
+   const LONG max_blk = scan_ident ? kMaxScanBlkIdentify : kMaxScanBlkSteady;
+   const double max_ms = scan_ident ? kMaxScanMsIdentify : kMaxScanMsSteady;
+   if (s_scan_freq.QuadPart == 0)
+   {
+      LARGE_INTEGER freq = {};
+      QueryPerformanceFrequency(&freq);
+      InterlockedExchange64(&s_scan_freq.QuadPart, freq.QuadPart);
+   }
+   LARGE_INTEGER scan_t0 = {};
+   QueryPerformanceCounter(&scan_t0);
+   if (InterlockedCompareExchange(&g_scan_budget_frame, 0, 0) != scan_frame)
+   {
+      while (InterlockedCompareExchange(&g_scan_roll_lock, 1, 0) != 0)
+         YieldProcessor();
+      if (g_scan_budget_frame != scan_frame)
+      {
+         InterlockedExchange(&g_scan_blk_frame, 0);
+         InterlockedExchange(&g_scan_budget_stop, 0);
+         MemoryBarrier();
+         InterlockedExchange(&g_scan_budget_frame, scan_frame);
+      }
+      InterlockedExchange(&g_scan_roll_lock, 0);
+   }
+   static thread_local LONG s_tl_scan_frame = -1;
+   static thread_local LONGLONG s_tl_scan_qpc = 0;
+   if (s_tl_scan_frame != scan_frame)
+   {
+      s_tl_scan_frame = scan_frame;
+      s_tl_scan_qpc = 0;
+   }
+   if (g_scan_budget_stop != 0)
+      return 0;
+   if (s_scan_freq.QuadPart > 0)
+   {
+      const double pre_ms = (double)s_tl_scan_qpc * 1000.0 / (double)s_scan_freq.QuadPart;
+      if (pre_ms >= max_ms)
+      {
+         InterlockedExchange(&g_scan_budget_stop, 1);
+         InterlockedExchange(&g_scan_trunc_frame, scan_frame);
+         if (InterlockedIncrement(&g_scan_budget_hits) == 1)
+            StickyLog("[Luma] SR: scan budget hit (%ld blocks, %.2f ms), sweep deferred",
+               (long)g_scan_blk_frame, pre_ms);
+         return 0;
+      }
+   }
+   struct ScanCpuGuard
+   {
+      LONGLONG t0;
+      LONGLONG& accum;
+      ~ScanCpuGuard()
+      {
+         LARGE_INTEGER end = {};
+         QueryPerformanceCounter(&end);
+         const LONGLONG dt = end.QuadPart - t0;
+         if (dt > 0)
+            accum += dt;
+      }
+   } scan_cpu_guard{ scan_t0.QuadPart, s_tl_scan_qpc };
+   // While the published table delivers a shift, a block that fails the gate may still be the
+   // reference plus that shift (the RefAlreadyShifted branch below), so the prefilter is only
+   // allowed when no shift is being delivered.
+   if (g_scan_fastskip < 0)
+   {
+      FILE* fastskip_fp = nullptr;
+      LONG fastskip_v = 1;
+      if (SwitchOpen(&fastskip_fp, "fastskip.txt", "r"))
+      {
+         int fastskip_tmp = 1;
+         if (fscanf_s(fastskip_fp, "%d", &fastskip_tmp) == 1)
+            fastskip_v = (fastskip_tmp != 0) ? 1 : 0;
+         fclose(fastskip_fp);
+      }
+      InterlockedExchange(&g_scan_fastskip, fastskip_v);
+   }
+   const bool scan_fastskip = (g_scan_fastskip != 0) &&
+      !(g_sticky_identify != 0 && StickyTableLive() != nullptr);
 
    // 69: with scanwin.txt the sweep only learns inside the scan window (see g_scan_win).
    // 80: a rescan over a live table leaves the sweep as the only writer, and it writes a couple of
@@ -4571,8 +5089,20 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
    SnapshotJitRef(ref);   // 65: one consistent generation for the whole map
    uint8_t* bytes = (uint8_t*)base;
    int written = 0;
-   for (int i = 0; i < g_scene_bind_count; ++i)
+   uint32_t raw_iter = 0;
+   LONG local_fastskip = 0;
+   LONG local_blk = 0;
+   LONG local_ref38_blocks = 0;
+   LONG local_probe_blocks = 0;
+   const int n_binds = g_scene_bind_count;
+   const int start_i = (n_binds > 0) ? (int)((uint32_t)InterlockedCompareExchange(&g_scan_bind_cursor, 0, 0) % (uint32_t)n_binds) : 0;
+   int next_step = 0;
+   for (int step = 0; step < n_binds; ++step)
    {
+      next_step = step;
+      if (g_scan_budget_stop != 0)
+         break;
+      const int i = (start_i + step) % n_binds;
       SceneCbBinding& bind = g_scene_binds[i];
       if (bind.handle != handle)
          continue;
@@ -4583,13 +5113,65 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
       const uint64_t end = off + (uint64_t)count * 16ull;
       if (off < region_offset || end > region_offset + region_size)
          continue;
+      if (g_ref_only_rt && P42HasSelection() && !P42Selected(bind.rt0) &&
+          (g_sticky_identify == 0 || g_shit_scan.n > 0 || g_ident_probe_p42drop >= 128))
+         continue;
 
       for (uint32_t k = 0; k < count; ++k)
       {
+         if (g_scan_budget_stop != 0)
+            break;
+         if (((++raw_iter) & 0x7FFu) == 0u && s_scan_freq.QuadPart > 0)
+         {
+            LARGE_INTEGER scan_now = {};
+            QueryPerformanceCounter(&scan_now);
+            const LONGLONG dt = scan_now.QuadPart - scan_t0.QuadPart;
+            const LONGLONG total_qpc = s_tl_scan_qpc + ((dt > 0) ? dt : 0);
+            const double elapsed_ms = (double)total_qpc * 1000.0 / (double)s_scan_freq.QuadPart;
+            if (elapsed_ms >= max_ms)
+            {
+               InterlockedExchange(&g_scan_budget_stop, 1);
+               InterlockedExchange(&g_scan_trunc_frame, scan_frame);
+               if (InterlockedIncrement(&g_scan_budget_hits) == 1)
+                  StickyLog("[Luma] SR: scan budget hit (%ld blocks, %.2f ms), sweep deferred",
+                     (long)g_scan_blk_frame, elapsed_ms);
+               break;
+            }
+         }
          float* m = (float*)(bytes + (off - region_offset) + (uint64_t)k * 16ull);
+         if (scan_fastskip && ScanPrefilterRejects(m, ref))
+         {
+            ++local_fastskip;
+            continue;
+         }
+         ++local_blk;
+         if ((local_blk & 0xFF) == 0)
+         {
+            InterlockedExchangeAdd(&g_scan_blk_frame, local_blk);
+            const LONG total_blk = InterlockedCompareExchange(&g_scan_blk_frame, 0, 0);
+            local_blk = 0;
+            double elapsed_ms = 0.0;
+            if (s_scan_freq.QuadPart > 0)
+            {
+               LARGE_INTEGER scan_now = {};
+               QueryPerformanceCounter(&scan_now);
+               const LONGLONG dt = scan_now.QuadPart - scan_t0.QuadPart;
+               const LONGLONG total_qpc = s_tl_scan_qpc + ((dt > 0) ? dt : 0);
+               elapsed_ms = (double)total_qpc * 1000.0 / (double)s_scan_freq.QuadPart;
+            }
+            if (elapsed_ms >= max_ms || total_blk >= max_blk)
+            {
+               InterlockedExchange(&g_scan_budget_stop, 1);
+               InterlockedExchange(&g_scan_trunc_frame, scan_frame);
+               if (InterlockedIncrement(&g_scan_budget_hits) == 1)
+                  StickyLog("[Luma] SR: scan budget hit (%ld blocks, %.2f ms), sweep deferred",
+                     (long)total_blk, elapsed_ms);
+               break;
+            }
+         }
          const float direct = ScoreAgainstRefWindow(m, ref, false);
          const float flipped = ScoreAgainstRefWindow(m, ref, true);
-         InterlockedIncrement(&g_ref38_blocks);
+         ++local_ref38_blocks;
 
          // Both copies of this matrix live in the pool (one as stored, one transposed), so the
          // orientation is only trusted when the other one is 100x worse. A block that scores low
@@ -4604,11 +5186,46 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
          // 57: sampled before the pass filter so the failure line can tell "the filter dropped it"
          // apart from "no block was anywhere near the reference".
          if (g_sticky_identify != 0)
+         {
+            ++local_probe_blocks;
             IdentProbeScore(good);
+         }
          if (g_ref_only_rt && !P42Selected(bind.rt0))
          {
             if (gate_ok)
+            {
                InterlockedIncrement(&g_ident_probe_p42drop);
+               if (bind.rt0 != 0 && g_ident_probe_p42drop_rt == 0)
+                  InterlockedCompareExchange64(&g_ident_probe_p42drop_rt, (LONG64)bind.rt0, 0);
+               // 98: feed the mode 40 hit table from the fresh gate_ok ref so p42 can promote
+               // on the first 3D frame instead of waiting for 80 probe frames.
+               if (g_p42_big_n == 0 && (bind.p40_frame != scan_frame || bind.p40_vp == 0))
+               {
+                  bind.p40_frame = scan_frame;
+                  bind.p40_vp = 1;
+                  while (InterlockedCompareExchange(&g_p40_rt_lock, 1, 0) != 0)
+                     YieldProcessor();
+                  bool known = false;
+                  for (int r = 0; r < g_p40_hit_rt_n; ++r)
+                     if (g_p40_hit_rt[r] == bind.rt0)
+                     {
+                        ++g_p40_hit_rt_cnt[r];
+                        if (bind.has_dsv != 0)
+                           g_p40_hit_rt_dsv[r] = 1;
+                        known = true;
+                        break;
+                     }
+                  if (!known && g_p40_hit_rt_n < 8)
+                  {
+                     g_p40_hit_rt[g_p40_hit_rt_n] = bind.rt0;
+                     g_p40_hit_rt_cnt[g_p40_hit_rt_n] = 1;
+                     g_p40_hit_rt_dsv[g_p40_hit_rt_n] = bind.has_dsv;
+                     ++g_p40_hit_rt_n;
+                  }
+                  MemoryBarrier();
+                  InterlockedExchange(&g_p40_rt_lock, 0);
+               }
+            }
             continue;
          }
          if (!gate_ok)
@@ -4665,7 +5282,11 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
                g_taa_cb[16], g_taa_cb[17], g_taa_cb[18], g_taa_cb[19]);
          }
          if (RefAlreadyShifted(ref, m, is_flipped, dx, dy))
+         {
+            if (g_sticky_identify != 0 && g_sticky_enable == 2)
+               StickyTableAdd(handle, off + (uint64_t)k * 16ull, bind.rt0, (int)is_flipped, g_pass_frame_id);
             break;
+         }
          float pristine[16];
          memcpy(pristine, m, 64);
          // 67: sweepoff.txt - score, record and commit as usual, but store nothing. The sweep is a
@@ -4692,6 +5313,7 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
             ++written;
             ++g_ref38_written;
             InterlockedIncrement(&g_shit_sweep_wr);
+            InterlockedIncrement(&g_frame_geom_jit_writes[(uint32_t)scan_frame & 15u]);
         }
          if (DiagBindLogWanted())
             DiagLogF("MATJIT ref38 slot=%d first=%u k=%u off=%llu score=%.6f transposed=%d rt=%llX",
@@ -4700,6 +5322,16 @@ static int PatchSceneCbRef38Window(void* base, uint64_t region_offset, uint64_t 
          break;
       }
    }
+   if (g_scan_budget_stop != 0 && n_binds > 0)
+      InterlockedExchange(&g_scan_bind_cursor, (LONG)((start_i + next_step) % n_binds));
+   if (local_fastskip != 0)
+      InterlockedExchangeAdd(&g_scan_fastskip_drops, local_fastskip);
+   if (local_blk != 0)
+      InterlockedExchangeAdd(&g_scan_blk_frame, local_blk);
+   if (local_ref38_blocks != 0)
+      InterlockedExchangeAdd(&g_ref38_blocks, local_ref38_blocks);
+   if (local_probe_blocks != 0)
+      InterlockedExchangeAdd(&g_ident_probe_blocks, local_probe_blocks);
    return written;
 }
 
@@ -4723,19 +5355,40 @@ static StickyTable* StickyTableLive(void)
    return (StickyTable*)InterlockedCompareExchangePointer((PVOID volatile*)&g_shit_pub, nullptr, nullptr);
 }
 
-// Called from the ref38 writer for every block it hits while the scan window is open. Appends
-// without dedupe (several alias binds and several scan frames record the same address); the commit
-// sorts and drops the repeats, which is a few ms once per rebuild and nothing per frame.
+// Called from the ref38 writer for every block it hits while the scan window is open. Deduplicates
+// in-place on (handle, offset) under a lightweight spinlock so repeated alias binds and multi-frame
+// scans never exhaust kStickyTableMax (4096) and mid-frame-truncate the table.
 static void StickyTableAdd(uint64_t handle, uint64_t offset, uint64_t rt0, int transposed, LONG frame)
 {
-   const LONG i = InterlockedIncrement(&g_shit_scan.n) - 1;
-   if (i < 0 || i >= kStickyTableMax)
-      return;
-   g_shit_scan.e[i].handle = handle;
-   g_shit_scan.e[i].offset = offset;
-   g_shit_scan.e[i].rt0 = rt0;
-   g_shit_scan.e[i].transposed = transposed;
-   g_shit_scan.e[i].frame = frame;
+   while (InterlockedCompareExchange(&g_shit_scan_lock, 1, 0) != 0)
+      YieldProcessor();
+   LONG n = g_shit_scan.n;
+   if (n > kStickyTableMax)
+      n = kStickyTableMax;
+   for (LONG k = 0; k < n; ++k)
+   {
+      if (g_shit_scan.e[k].handle == handle && g_shit_scan.e[k].offset == offset)
+      {
+         g_shit_scan.e[k].rt0 = rt0;
+         g_shit_scan.e[k].transposed = transposed;
+         if (frame > g_shit_scan.e[k].frame)
+            g_shit_scan.e[k].frame = frame;
+         MemoryBarrier();
+         InterlockedExchange(&g_shit_scan_lock, 0);
+         return;
+      }
+   }
+   if (n < kStickyTableMax)
+   {
+      g_shit_scan.e[n].handle = handle;
+      g_shit_scan.e[n].offset = offset;
+      g_shit_scan.e[n].rt0 = rt0;
+      g_shit_scan.e[n].transposed = transposed;
+      g_shit_scan.e[n].frame = frame;
+      InterlockedExchange(&g_shit_scan.n, n + 1);
+   }
+   MemoryBarrier();
+   InterlockedExchange(&g_shit_scan_lock, 0);
 }
 
 // First entry whose handle is >= the one asked for. The table is sorted by (handle, offset), so
@@ -4793,6 +5446,16 @@ static bool StickyCanonLooksLikeRef(const float* ref, const float* m, bool trans
 // Sorts the scan, drops the duplicates, publishes into the next round-robin buffer.
 static LONG StickyTableCommit(LONG frame)
 {
+   while (InterlockedCompareExchange(&g_shit_scan_lock, 1, 0) != 0)
+      YieldProcessor();
+   struct ScanLockGuard
+   {
+      ~ScanLockGuard()
+      {
+         MemoryBarrier();
+         InterlockedExchange(&g_shit_scan_lock, 0);
+      }
+   } scan_lock_guard;
    LONG n = g_shit_scan.n;
    if (n > kStickyTableMax)
       n = kStickyTableMax;
@@ -4810,14 +5473,107 @@ static LONG StickyTableCommit(LONG frame)
    // Publishing that union is what made n=1621 (four frames of ~405) and what the delivery loop
    // then charged as must-miss content. Keep one frame: the addresses the full pool sweep really
    // wrote, which is the same set mode 38 patched through.
-   LONG newest = -1;
+   // 92: keep the newest even AND newest odd scan frames so both double-buffered CB pool
+   // parities are retained (~550 entries, well under kStickyTableMax=4096) instead of leaving
+   // alternating frames uncovered.
+   // 97: track them per handle so a scan continued across frames keeps every handle's own
+   // newest even/odd pair instead of dropping an earlier handle's frame.
+   struct HandleParity
+   {
+      uint64_t handle;
+      LONG newest_even;
+      LONG newest_odd;
+      bool has_even;
+      bool has_odd;
+   };
+   HandleParity hp[kStickyHandlesMax] = {};
+   int hp_n = 0;
+   bool hp_overflow = false;
+   LONG newest_even = 0;
+   LONG newest_odd = 0;
+   bool have_even = false;
+   bool have_odd = false;
    for (LONG i = 0; i < n; ++i)
-      if (e[i].frame > newest)
-         newest = e[i].frame;
+   {
+      const uint64_t h = e[i].handle;
+      HandleParity* slot = nullptr;
+      for (int j = 0; j < hp_n; ++j)
+         if (hp[j].handle == h)
+         {
+            slot = &hp[j];
+            break;
+         }
+      if (slot == nullptr)
+      {
+         if (hp_n < kStickyHandlesMax)
+         {
+            slot = &hp[hp_n++];
+            slot->handle = h;
+         }
+         else
+            hp_overflow = true;
+      }
+      if (slot != nullptr)
+      {
+         if ((e[i].frame & 1) == 0)
+         {
+            if (!slot->has_even || e[i].frame > slot->newest_even)
+            {
+               slot->newest_even = e[i].frame;
+               slot->has_even = true;
+            }
+         }
+         else
+         {
+            if (!slot->has_odd || e[i].frame > slot->newest_odd)
+            {
+               slot->newest_odd = e[i].frame;
+               slot->has_odd = true;
+            }
+         }
+      }
+      if ((e[i].frame & 1) == 0)
+      {
+         if (!have_even || e[i].frame > newest_even)
+         {
+            newest_even = e[i].frame;
+            have_even = true;
+         }
+      }
+      else
+      {
+         if (!have_odd || e[i].frame > newest_odd)
+         {
+            newest_odd = e[i].frame;
+            have_odd = true;
+         }
+      }
+   }
    LONG keep = 0;
    for (LONG i = 0; i < n; ++i)
-      if (e[i].frame == newest)
+   {
+      bool keep_entry = false;
+      if (hp_overflow)
+      {
+         keep_entry = (have_even && e[i].frame == newest_even) ||
+            (have_odd && e[i].frame == newest_odd);
+      }
+      else
+      {
+         const HandleParity* slot = nullptr;
+         for (int j = 0; j < hp_n; ++j)
+            if (hp[j].handle == e[i].handle)
+            {
+               slot = &hp[j];
+               break;
+            }
+         if (slot != nullptr)
+            keep_entry = (slot->has_even && e[i].frame == slot->newest_even) ||
+               (slot->has_odd && e[i].frame == slot->newest_odd);
+      }
+      if (keep_entry)
          e[keep++] = e[i];
+   }
    n = keep;
    if (n <= 0)
    {
@@ -4910,12 +5666,69 @@ static LONG StickyTableCommit(LONG frame)
          vc[best] = 0;
       }
    }
+   // 93: build deduplicated handle table directly inside the atomically published StickyTable.
+   LONG hcnt = 0;
+   StickyHandleInfo htmp[kStickyHandlesMax] = {};
+   for (LONG i = 0; i < out; )
+   {
+      const uint64_t cur_h = e[i].handle;
+      LONG j = i + 1;
+      while (j < out && e[j].handle == cur_h)
+         ++j;
+      if (hcnt < kStickyHandlesMax)
+      {
+         LONG tr_votes = 0;
+         uint64_t h_max_off = 0;
+         for (LONG k = i; k < j; ++k)
+         {
+            if (e[k].transposed != 0)
+               ++tr_votes;
+            if (e[k].offset > h_max_off)
+               h_max_off = e[k].offset;
+         }
+         uint8_t slot = 3;
+         for (int r = 0; r < 3; ++r)
+         {
+            if (g_shit_rt_cnt[r] != 0 && e[i].rt0 == g_shit_rt[r])
+            {
+               slot = (uint8_t)r;
+               break;
+            }
+         }
+         htmp[hcnt].handle = cur_h;
+         htmp[hcnt].rt0 = e[i].rt0;
+         htmp[hcnt].transposed = (tr_votes * 2 >= (j - i)) ? 1 : 0;
+         htmp[hcnt].rt_slot = slot;
+         htmp[hcnt].max_off = (h_max_off <= 0xFFFFFFFFull) ? (uint32_t)h_max_off : 0xFFFFFFFFu;
+         ++hcnt;
+      }
+      i = j;
+   }
    StickyTable* dst = &g_shit_buf[g_shit_buf_next];
    memcpy(dst->e, e, sizeof(StickyHit) * (size_t)out);
+   memcpy(dst->handles, htmp, sizeof(StickyHandleInfo) * (size_t)hcnt);
+   dst->handle_count = hcnt;
+   InterlockedExchange(&g_ovf_base_handle_count, hcnt);
+   for (int h = 0; h < kStickyHandlesMax; ++h)
+   {
+      InterlockedExchange(&g_hdl_max_off[h],
+         (h < hcnt && htmp[h].max_off <= (uint32_t)LONG_MAX) ? (LONG)htmp[h].max_off : 0);
+      InterlockedExchange(&g_hdl_logged_commit[h], 0);
+      InterlockedExchange(&g_ref_hdl_frame[h], 0);
+      InterlockedExchange(&g_ref_hdl_tries[h], 0);
+   }
    InterlockedExchange(&dst->n, out);
    InterlockedExchangePointer((PVOID volatile*)&g_shit_pub, (PVOID)dst);
    g_shit_buf_next = (g_shit_buf_next + 1) % kStickyTableBuffers;
    InterlockedExchange(&g_shit_pub_frame, frame);
+   InterlockedExchange64(&g_shit_hdl_seen, 0);
+   InterlockedExchange64(&g_shit_hdl_seen_prev, 0);
+   InterlockedExchange(&g_ovf_cand_count, 0);
+   InterlockedExchange64(&g_ovf_probed_mask, 0);
+   InterlockedExchange(&g_ovf_watch_until, frame + 12);
+   InterlockedExchange(&g_ovf_last_trigger, -1000);
+   for (int r = 0; r < 4; ++r)
+      InterlockedExchange(&g_shit_hdl_rt_wr[r], 0);
    // 72: tablediag=2 only, one line per entry of the published table (runs once per rebuild, on the
    // frame boundary thread): k = table index the tdf bitmaps use, h = pool handle (low 32 bits),
    // off = byte offset in that pool, rt0 = render target the bind drew into when the sweep recorded
@@ -4940,7 +5753,12 @@ static LONG StickyTableCommit(LONG frame)
    InterlockedExchange(&g_shit_stale, 0);
    InterlockedExchange(&g_shit_miss_tick, 0);
    for (int i = 0; i < kShitSeenWords; ++i)
+   {
       InterlockedExchange(&g_shit_seen[i], 0);
+      InterlockedExchange(&g_shit_seen_prev[i], 0);
+   }
+   // Clear stale scene binds once the table is published so steady-state unmaps skip them.
+   g_scene_bind_count = 0;
    return out;
 }
 
@@ -4960,15 +5778,17 @@ static void StickyTableRefreshRef(uint8_t* base, uint64_t region_offset, uint64_
       return;
    const LONG n = t->n;
    const uint64_t region_end = region_offset + region_size;
-   // 52: this used to adopt the bytes of the first non-zero entry as the frame's reference with no
-   // content check at all. While the table was the union of four scan frames, that entry was very
-   // often a stale ring slot holding some other draw's matrix, and every patch of the frame then
-   // computed its shift against that garbage - the streaks, the black character and the blue bars
-   // of 50 all arrive through here. The pool keeps one copy of the view projection per draw, so
-   // require two entries of this map to agree before the reference is taken over; a lone candidate
-   // is left alone and the previous frame's reference stays.
-   float cand[16];
-   bool have = false;
+   float rdx = 0.0f, rdy = 0.0f;
+   const bool have_shift = ComputeFrameMatJitDelta(frame, &rdx, &rdy);
+   float cur_ref[16];
+   const bool have_cur = (g_taa_cb_len >= kRefWindow + 16) &&
+      SnapshotJitRef(cur_ref) && IsValidViewProj(cur_ref);
+
+   // Track up to 8 distinct valid VP candidates in this map so a stray non-main VP at offset 0
+   // cannot block 2+ copies of the real main-camera VP later in the same map.
+   float cands[8][16];
+   int   counts[8] = {};
+   int   ncands = 0;
    for (LONG i = StickyLowerBound(t, n, handle); i < n; ++i)
    {
       const StickyHit& h = t->e[i];
@@ -4992,48 +5812,348 @@ static void StickyTableRefreshRef(uint8_t* base, uint64_t region_offset, uint64_
          }
       if (!uploaded)
          continue;   // nothing uploaded in this slot yet; a later map of this frame will have it
-      // 69: our own store of this frame is not an upload (see g_ref_skip).
+      // Always skip our own shifted stores so we never re-adopt ref+shift.
+      if (have_shift && StickyShiftCached(m, frame, rdx, rdy))
       {
-         float rdx = 0.0f, rdy = 0.0f;
-         if (ComputeMatJitDelta(&rdx, &rdy) && StickyShiftCached(m, frame, rdx, rdy))
-         {
-            InterlockedIncrement(&g_shit_ref_from_shift);
-            if (g_ref_skip != 0)
-               continue;
-         }
+         InterlockedIncrement(&g_shit_ref_from_shift);
+         continue;
       }
       float can[16];
       for (int r = 0; r < 4; ++r)
          for (int c = 0; c < 4; ++c)
             can[r * 4 + c] = h.transposed ? m[c * 4 + r] : m[r * 4 + c];
-      if (!have)
-      {
-         memcpy(cand, can, sizeof(cand));
-         have = true;
+      if (!IsValidViewProj(can))
          continue;
-      }
-      bool agree = true;
-      for (int k = 0; k < 16; ++k)
+      float dx_in = 0.0f, dy_in = 0.0f;
+      UnjitterViewProj(can, &dx_in, &dy_in);
+      if (fabsf(dx_in) > 0.01f || fabsf(dy_in) > 0.01f)
+         continue;
+
+      int match = -1;
+      for (int ci = 0; ci < ncands; ++ci)
       {
-         const float scale = (fabsf(cand[k]) > 1.0f) ? fabsf(cand[k]) : 1.0f;
-         if (fabsf(can[k] - cand[k]) > 0.002f * scale)
+         bool agree = true;
+         for (int k = 0; k < 16; ++k)
          {
-            agree = false;
+            const float scale = (fabsf(cands[ci][k]) > 1.0f) ? fabsf(cands[ci][k]) : 1.0f;
+            if (fabsf(can[k] - cands[ci][k]) > 0.002f * scale)
+            {
+               agree = false;
+               break;
+            }
+         }
+         if (agree)
+         {
+            match = ci;
             break;
          }
       }
-      if (!agree)
+      if (match >= 0)
+      {
+         ++counts[match];
+      }
+      else if (ncands < 8)
+      {
+         memcpy(cands[ncands], can, sizeof(can));
+         counts[ncands] = 1;
+         ++ncands;
+      }
+   }
+   // 92: full-map anti-zombie candidate selection across priority tiers so dormant past-frame
+   // VP(N-k) slots in the CB ring cannot beat the current frame's live VP(N).
+   int best_k = -1;
+   int best_tier = 99;
+   for (int ci = 0; ci < ncands; ++ci)
+   {
+      if (counts[ci] < 2)
          continue;
-      // 65b: publish through the jump check. A refusal leaves the frame unlatch so another map of
-      // this frame (or the next frame) can still supply a candidate.
-      if (!AdoptJitRef(cand, frame))
+      const bool is_cur = have_cur && RefMaxDelta(cands[ci], cur_ref) <= 0.001f;
+      const bool is_zombie = !is_cur && MatchesJitHist(cands[ci], 0.002f);
+      const bool is_cont = !have_cur || ViewProjContinuous(cands[ci], cur_ref);
+      int tier = 0;
+      if (!is_zombie && is_cont)
+         tier = 1;
+      else if (!is_zombie && have_cur && SameCameraIntrinsics(cands[ci], cur_ref))
+         tier = 2;
+      else if (!is_zombie)
+         tier = 3;
+      else if (counts[ci] >= 8)
+         tier = 4;
+      else
          continue;
+      if (best_k < 0 || tier < best_tier || (tier == best_tier && counts[ci] > counts[best_k]))
+      {
+         best_k = ci;
+         best_tier = tier;
+      }
+   }
+   if (best_k >= 0 && AdoptJitRef(cands[best_k], frame))
+   {
       InterlockedExchange(&g_shit_latch_cov, (LONG)g_shit_frame_cov);
       InterlockedExchange(&g_sticky_ref_frame, frame);
       return;
    }
-   if (have)
+   if (ncands > 0)
       InterlockedIncrement(&g_shit_ref_unconfirmed);
+}
+
+// 93: O(handle_count) lookup into the atomically published handle table (typically 8 handles = 1 cache line).
+static inline int StickyFindHandleIndex(const StickyTable* t, uint64_t handle)
+{
+   if (t == nullptr)
+      return -1;
+   const LONG hc = t->handle_count;
+   for (LONG i = 0; i < hc; ++i)
+      if (t->handles[i].handle == handle)
+         return (int)i;
+   return -1;
+}
+
+// 94: Anti-zombie priority-tiered handle-level reference refresh. Scans 256B-aligned slots in
+// the first 256 KB of a known handle, strictly rejects any previously jittered slot
+// (|dx_in| >= 1e-5 or |dy_in| >= 1e-5), collects up to 16 distinct candidates, exits early ONLY
+// when an unmistakable Tier-1 live moving camera reaches count >= 4, and otherwise ranks
+// candidates across Tiers 1..4 using 256-frame g_jit_hist zombie filtering.
+static void HandleRefreshRef(uint8_t* base, uint64_t region_offset, uint64_t region_size,
+   const StickyHandleInfo& H, LONG frame, int hidx)
+{
+   if (InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0) == frame || base == nullptr || region_size < 64ull)
+      return;
+   // 104: per-handle per-frame call throttle (the pool maps ~1678 times a frame; scanning the
+   // first 256 KB for every map is a 206 ms/frame storm). Allow a few late retries in case an
+   // uncached handle's first unmap was a non-VP upload.
+   LONG tries = 0;
+   if (hidx >= 0 && hidx < kStickyHandlesMax)
+   {
+      const LONG prev_f = InterlockedCompareExchange(&g_ref_hdl_frame[hidx], frame, frame);
+      if (prev_f != frame)
+      {
+         if (InterlockedCompareExchange(&g_ref_hdl_frame[hidx], frame, prev_f) == prev_f)
+            InterlockedExchange(&g_ref_hdl_tries[hidx], 1);
+         tries = 1;
+      }
+      else
+      {
+         tries = InterlockedIncrement(&g_ref_hdl_tries[hidx]);
+      }
+      if (tries > 8 && tries != 12 && tries != 16 && tries != 24 && tries != 32)
+         return;
+   }
+   const LONG last_ref_f = InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0);
+   // 105: rt=1 first-call yield. When the previous frame's reference was latched, let this
+   // frame's rt=0 depth pre-pass upload the new camera before rt=1 tries to refresh.
+   if (H.rt_slot != 0 && tries == 1 && (last_ref_f > 0 && frame <= last_ref_f + 1))
+      return;
+   const size_t start_off = (size_t)(((region_offset + 255ull) & ~255ull) - region_offset);
+   const size_t reg_sz = (size_t)region_size;
+   const size_t cap_end = start_off + (size_t)262144;
+   const size_t scan_end = (reg_sz < cap_end) ? reg_sz : cap_end;
+   const bool tr = (H.transposed != 0);
+
+   // 104: lazy per-call snapshot of g_jit_hist; taken at most once per call, so the zombie check
+   // no longer locks and copies 16 KB inside the candidate loop.
+   static thread_local float hist_snap[kJitHistMax][16];
+   static thread_local float bad_hist_snap[kBadJitHistMax][16];
+   LONG hist_snap_count = 0;
+   LONG bad_hist_snap_count = 0;
+   bool hist_snap_loaded = false;
+   auto matches_hist_local = [&](const float can[16], float eps) -> bool
+   {
+      if (!hist_snap_loaded)
+      {
+         while (InterlockedCompareExchange(&g_jit_hist_lock, 1, 0) != 0)
+            YieldProcessor();
+         hist_snap_count = (g_jit_hist_count <= kJitHistMax) ? g_jit_hist_count : kJitHistMax;
+         if (hist_snap_count > 0)
+            memcpy(hist_snap, g_jit_hist, (size_t)hist_snap_count * 64u);
+         bad_hist_snap_count = (g_bad_vp_hist_count <= kBadJitHistMax) ? g_bad_vp_hist_count : kBadJitHistMax;
+         if (bad_hist_snap_count > 0)
+            memcpy(bad_hist_snap, g_bad_vp_hist, (size_t)bad_hist_snap_count * 64u);
+         InterlockedExchange(&g_jit_hist_lock, 0);
+         hist_snap_loaded = true;
+      }
+      for (LONG k = 0; k < hist_snap_count; ++k)
+      {
+         if (RefMaxDelta(can, hist_snap[k]) <= eps)
+            return true;
+      }
+      for (LONG k = 0; k < bad_hist_snap_count; ++k)
+      {
+         if (RefMaxDelta(can, bad_hist_snap[k]) <= eps)
+            return true;
+      }
+      if (g_jit_prev_valid != 0 && RefMaxDelta(can, g_jit_prev_ref) <= eps)
+         return true;
+      return false;
+   };
+
+   float cur_ref[16];
+   const bool cur_ok = (g_taa_cb_len >= kRefWindow + 16) &&
+      SnapshotJitRef(cur_ref) && IsValidViewProj(cur_ref);
+
+   float  cands[16][16];
+   int    counts[16] = {};
+   size_t first_off[16] = {};
+   int    ncands = 0;
+
+   for (size_t off = start_off; off + 64 <= scan_end; off += 256)
+   {
+      if (InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0) == frame)
+         return;
+      const float* m = reinterpret_cast<const float*>(base + off);
+      if (m[0] == 0.0f && m[1] == 0.0f && m[2] == 0.0f && m[3] == 0.0f)
+         continue;
+      float can[16];
+      for (int r = 0; r < 4; ++r)
+         for (int c = 0; c < 4; ++c)
+            can[r * 4 + c] = tr ? m[c * 4 + r] : m[r * 4 + c];
+      if (!IsValidViewProj(can))
+         continue;
+      float dx_in = 0.0f, dy_in = 0.0f;
+      UnjitterViewProj(can, &dx_in, &dy_in);
+      // STRICT FRESH FILTER: any previously patched slot has max(|dx_in|, |dy_in|) >= 3.26e-5.
+      if (fabsf(dx_in) >= 1e-5f || fabsf(dy_in) >= 1e-5f)
+         continue;
+
+      int match = -1;
+      for (int ci = 0; ci < ncands; ++ci)
+      {
+         if (RefMaxDelta(can, cands[ci]) <= 0.001f)
+         {
+            match = ci;
+            break;
+         }
+      }
+      if (match >= 0)
+      {
+         if (counts[match] < 0)
+            continue;
+         ++counts[match];
+         // Fast-path exit early ONLY for an unmistakable Tier-1 brand-new continuous moving camera.
+         // 101: never lock onto a residue candidate behind the head of the ring (match > 0).
+         // 105: only allow from the second try of the frame (tries >= 2) so the first unmap of a
+         // recycled pool cannot latch a zombie on refresh_cnt=1 with a 1 KB scan.
+         if (tries >= 2 && match == 0 && counts[match] == 4 && cur_ok &&
+             RefMaxDelta(cands[match], cur_ref) > 0.001f &&
+             SameCameraIntrinsics(cands[match], cur_ref) &&
+             ViewProjContinuous(cands[match], cur_ref) &&
+             !matches_hist_local(cands[match], 0.0005f))
+         {
+            while (InterlockedCompareExchange(&g_sticky_ref_lock, 1, 0) != 0)
+               YieldProcessor();
+            if (InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0) == frame)
+            {
+               InterlockedExchange(&g_sticky_ref_lock, 0);
+               return;
+            }
+            const bool adopted = AdoptJitRef(cands[match], frame);
+            if (adopted)
+            {
+               InterlockedExchange(&g_shit_latch_cov, (LONG)g_shit_frame_cov);
+               InterlockedExchange(&g_sticky_ref_frame, frame);
+            }
+            MemoryBarrier();
+            InterlockedExchange(&g_sticky_ref_lock, 0);
+            if (adopted)
+               return;
+            counts[match] = -10000;
+         }
+      }
+      else if (ncands < 16)
+      {
+         memcpy(cands[ncands], can, sizeof(can));
+         counts[ncands] = 1;
+         first_off[ncands] = off;
+         ++ncands;
+      }
+   }
+
+   // 101: zombie tail-chain guard. If the head of the buffer (Unmap #1) has just written a
+   // single fresh VP(N) while later candidates are stale residues, wait for Unmap #2
+   // (counts[0] == 2 wins Tier 1 with the smallest first_off) instead of latching a
+   // tail zombie VP(N-k).
+   // 105: universal head guard - also yields when the head candidate is the static camera
+   // (is_cur), covering the stationary-camera zombie tail case as well.
+   if (ncands >= 2 && first_off[0] <= 4096 && counts[0] == 1 && cur_ok &&
+       (RefMaxDelta(cands[0], cur_ref) <= 0.001f ||
+        (RefMaxDelta(cands[0], cur_ref) > 0.001f &&
+         SameCameraIntrinsics(cands[0], cur_ref) &&
+         ViewProjContinuous(cands[0], cur_ref) &&
+         !matches_hist_local(cands[0], 0.0005f))))
+   {
+      return;
+   }
+
+   // Classify all candidates with count >= 2 across Tiers 1..4 and adopt the highest-priority winner.
+   for (int attempt = 0; attempt < ncands; ++attempt)
+   {
+      if (InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0) == frame)
+         return;
+      int best_k = -1;
+      int best_tier = 99;
+      for (int ci = 0; ci < ncands; ++ci)
+      {
+         if (counts[ci] < 2)
+            continue;
+         const bool is_cur = cur_ok && RefMaxDelta(cands[ci], cur_ref) <= 0.001f;
+         const bool is_old_hist = !is_cur && matches_hist_local(cands[ci], 0.0005f);
+         int tier = 0;
+         if (!is_cur && !is_old_hist && cur_ok &&
+             SameCameraIntrinsics(cands[ci], cur_ref) &&
+             ViewProjContinuous(cands[ci], cur_ref))
+            tier = 1;
+         else if (is_cur)
+            tier = 2;
+         // 105: only accept a non-history Tier-3 candidate when it is a true cut at the head of
+         // the pool (offset <= 4096) or has strong repeated support outside the last 2 frames.
+         // Deep-pool stale zombies can no longer hijack a normal frame.
+         else if (!is_old_hist &&
+            (first_off[ci] <= 4096 || (counts[ci] >= 16 && (last_ref_f <= 0 || frame > last_ref_f + 2))))
+            tier = 3;
+         else if (is_old_hist && counts[ci] >= 16 && (last_ref_f <= 0 || frame > last_ref_f + 2))
+            tier = 4;
+         else
+            continue;
+
+         bool better = false;
+         if (best_k < 0 || tier < best_tier)
+            better = true;
+         else if (tier == best_tier)
+         {
+            if (tier <= 3)
+               better = (first_off[ci] < first_off[best_k]);
+            else
+               better = (counts[ci] > counts[best_k]) ||
+                        (counts[ci] == counts[best_k] && first_off[ci] < first_off[best_k]);
+         }
+         if (better)
+         {
+            best_k = ci;
+            best_tier = tier;
+         }
+      }
+      if (best_k < 0)
+         break;
+
+      while (InterlockedCompareExchange(&g_sticky_ref_lock, 1, 0) != 0)
+         YieldProcessor();
+      if (InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0) == frame)
+      {
+         InterlockedExchange(&g_sticky_ref_lock, 0);
+         return;
+      }
+      const bool adopted = AdoptJitRef(cands[best_k], frame);
+      if (adopted)
+      {
+         InterlockedExchange(&g_shit_latch_cov, (LONG)g_shit_frame_cov);
+         InterlockedExchange(&g_sticky_ref_frame, frame);
+      }
+      MemoryBarrier();
+      InterlockedExchange(&g_sticky_ref_lock, 0);
+      if (adopted)
+         return;
+      counts[best_k] = -10000;
+   }
 }
 
 // ref+shift in both orientations, built once per frame. The delivery loop asks ~1e5 times a frame
@@ -5048,14 +6168,18 @@ static bool StickyShiftCached(const float* m, LONG frame, float dx, float dy)
    static thread_local LONG  s_ash_frame = -1;
    static thread_local float s_ash_dx = 0.0f;
    static thread_local float s_ash_dy = 0.0f;
-   if (s_ash_frame != frame || s_ash_dx != dx || s_ash_dy != dy)
+   static thread_local LONG  s_ash_seq = -1;
+   const LONG ref_seq = InterlockedCompareExchange(&g_jit_ref_seq, 0, 0);
+   if (s_ash_frame != frame || s_ash_dx != dx || s_ash_dy != dy || s_ash_seq != ref_seq)
    {
       float ref[16];
       SnapshotJitRef(ref);   // 65: both orientations from one generation
+      const LONG snap_seq = InterlockedCompareExchange(&g_jit_ref_seq, 0, 0);
       BuildShiftedRef(ref, s_ash[0], false, dx, dy);
       BuildShiftedRef(ref, s_ash[1], true, dx, dy);
       s_ash_dx = dx;
       s_ash_dy = dy;
+      s_ash_seq = ((snap_seq & 1) == 0) ? snap_seq : -1;
       s_ash_frame = frame;   // last, so a half built pair is rebuilt instead of trusted
    }
    for (int t = 0; t < 2; ++t)
@@ -5075,6 +6199,127 @@ static bool StickyShiftCached(const float* m, LONG frame, float dx, float dy)
          return true;
    }
    return false;
+}
+
+// 101: light-weight per-draw probe for dynamically allocated overflow CB pool handles. Only
+// runs while g_ovf_watch_until covers the current frame (triggered by proximity to the end of
+// the 4 MB pool or by a per-pass write-count skew). Records untracked VS cb handles whose draw
+// renders into a P42Selected(rt0) pass so OnUnmapBufferRegion can promote them atomically.
+static void WatchOverflowCbBindings(ID3D11DeviceContext* ctx, const StickyTable* live_tbl)
+{
+   if (ctx == nullptr || live_tbl == nullptr || g_graph_width <= 0 || g_graph_height <= 0)
+      return;
+   UINT vp_count = 1;
+   D3D11_VIEWPORT vp = {};
+   ctx->RSGetViewports(&vp_count, &vp);
+   if (vp_count != 1 ||
+      (unsigned int)vp.Width != (unsigned int)g_graph_width ||
+      (unsigned int)vp.Height != (unsigned int)g_graph_height)
+      return;
+
+   uint64_t rt0 = 0;
+   {
+      ID3D11RenderTargetView* rtv = nullptr;
+      ctx->OMGetRenderTargets(1, &rtv, nullptr);
+      if (rtv != nullptr)
+      {
+         ID3D11Resource* res = nullptr;
+         rtv->GetResource(&res);
+         if (res != nullptr)
+         {
+            rt0 = (uint64_t)(uintptr_t)res;
+            res->Release();
+         }
+         rtv->Release();
+      }
+   }
+   if (rt0 == 0 || !P42Selected(rt0))
+      return;
+
+   uint8_t rt_slot = 3;
+   bool slot_found = false;
+   for (LONG i = 0; i < live_tbl->handle_count; ++i)
+      if (live_tbl->handles[i].rt0 == rt0)
+      {
+         rt_slot = live_tbl->handles[i].rt_slot;
+         slot_found = true;
+         break;
+      }
+   if (!slot_found)
+   {
+      for (int r = 0; r < 3; ++r)
+         if (g_shit_rt_cnt[r] != 0 && rt0 == g_shit_rt[r])
+         {
+            rt_slot = (uint8_t)r;
+            slot_found = true;
+            break;
+         }
+   }
+   if (!slot_found)
+   {
+      for (int i = 0; i < g_p42_big_n; ++i)
+         if (g_p42_big[i] == rt0)
+         {
+            rt_slot = (uint8_t)((i < 3) ? i : 3);
+            break;
+         }
+   }
+
+   if (g_scene_bind_ctx.ctx != ctx)
+   {
+      g_scene_bind_ctx.ctx1.reset();
+      ctx->QueryInterface(&g_scene_bind_ctx.ctx1);
+      g_scene_bind_ctx.ctx = ctx;
+   }
+   if (g_scene_bind_ctx.ctx1.get() == nullptr)
+      return;
+
+   ID3D11Buffer* cbs[8] = {};
+   UINT firsts[8] = {};
+   UINT nums[8] = {};
+   g_scene_bind_ctx.ctx1->VSGetConstantBuffers1(0, 8, cbs, firsts, nums);
+   for (int s = 0; s < 8; ++s)
+   {
+      ID3D11Buffer* cb = cbs[s];
+      if (cb == nullptr)
+         continue;
+      if (nums[s] != 0)
+      {
+         D3D11_BUFFER_DESC bdesc = {};
+         cb->GetDesc(&bdesc);
+         if (bdesc.ByteWidth != 4194304u)
+         {
+            cb->Release();
+            continue;
+         }
+         const uint64_t h = (uint64_t)(uintptr_t)cb;
+         if (StickyFindHandleIndex(live_tbl, h) < 0)
+         {
+            while (InterlockedCompareExchange(&g_ovf_cand_lock, 1, 0) != 0)
+               YieldProcessor();
+            const LONG cnt = InterlockedCompareExchange(&g_ovf_cand_count, 0, 0);
+            bool dup = false;
+            for (LONG ci = 0; ci < cnt && ci < kOverflowCandMax; ++ci)
+               if (g_ovf_cands[ci].handle == h)
+               {
+                  dup = true;
+                  break;
+               }
+            if (!dup && cnt < kOverflowCandMax)
+            {
+               OverflowHandleCand& c = g_ovf_cands[cnt];
+               c.handle = h;
+               c.rt0 = rt0;
+               c.rt_slot = rt_slot;
+               MemoryBarrier();
+               InterlockedIncrement(&g_ovf_cand_count);
+            }
+            MemoryBarrier();
+            InterlockedExchange(&g_ovf_cand_lock, 0);
+         }
+      }
+      cb->Release();
+   }
 }
 
 // 67: rtmask predicate. 0 = everything allowed (product). Ranks come from StickyTableCommit, which
@@ -5252,6 +6497,8 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
       return 0;
    if (g_sweep_sole != 0)    // 68: the sweep owns every write, see g_sweep_sole
       return 0;
+   if (!ComputeFrameMatJitDelta(frame, &dx, &dy))
+      return 0;
    if ((dx == 0.0f && dy == 0.0f) || g_taa_cb_len < kRefWindow + 16 ||
       base == nullptr || region_size == 0)
       return 0;
@@ -5349,7 +6596,8 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
             continue;   // REF - this frame's unjittered view projection
          bool gstale = false;
          float gprev[16];
-         if (StickyPrevRef(gprev, frame))
+         const bool have_gprev = StickyPrevRef(gprev, frame);
+         if (have_gprev)
          {
             float gdp = StickyCanonDelta(gprev, gp, gtr);
             if (gdp > ga_eps)
@@ -5361,7 +6609,40 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
             gstale = (gdp <= ga_eps);
          }
          if (!gstale)
-            ++refused;   // OTHER - the write path would leave it alone, so the set would split
+         {
+            // Only count a genuinely conflicting camera VP as a groupall split; unrelated recycled
+            // CB pool slots (non-VP data) and previous-frame-shifted copies of ref must not drop
+            // valid camera writes in the same handle.
+            bool matched_unjit = false;
+            bool conflict_vp = false;
+            for (int oi = 0; oi < 2; ++oi)
+            {
+               const bool use_tr = (oi == 0) ? gtr : !gtr;
+               float gcan[16];
+               for (int r = 0; r < 4; ++r)
+                  for (int c = 0; c < 4; ++c)
+                     gcan[r * 4 + c] = use_tr ? gp[c * 4 + r] : gp[r * 4 + c];
+               if (!IsValidViewProj(gcan))
+                  continue;
+               float udx = 0.0f, udy = 0.0f;
+               UnjitterViewProj(gcan, &udx, &udy);
+               if (fabsf(udx) <= 0.01f && fabsf(udy) <= 0.01f)
+               {
+                  const float du = RefMaxDelta(gcan, ref);
+                  if (du <= ga_eps ||
+                      (have_gprev && RefMaxDelta(gcan, gprev) <= ga_eps) ||
+                      MatchesJitHist(gcan, ga_eps) ||
+                      SameCameraIntrinsics(gcan, ref))
+                  {
+                     matched_unjit = true;
+                     break;
+                  }
+               }
+               conflict_vp = true;
+            }
+            if (!matched_unjit && conflict_vp)
+               ++refused;   // genuinely conflicting camera VP - the set would split
+         }
       }
       if (refused > 0)
       {
@@ -5441,9 +6722,12 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
          {
             InterlockedIncrement(&g_shit_struct_rej);
             InterlockedIncrement(&g_sticky_miss_content);
-            InterlockedIncrement64(&g_shit_miss);
-            InterlockedIncrement(&g_shit_win_miss);
-            InterlockedIncrement(&g_shit_frame_miss);
+            if (ga_drop == 0)
+            {
+               InterlockedIncrement64(&g_shit_miss);
+               InterlockedIncrement(&g_shit_win_miss);
+               InterlockedIncrement(&g_shit_frame_miss);
+            }
             if (g_tablediag == 2)
                StickyDiagCover(i, 3, g_shit_other);
             continue;
@@ -5452,8 +6736,12 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
          if (i < kStickyBaseSlots && g_shit_base_frame[i] == frame)
          {
             memcpy(base, g_shit_base[i], 64);
+            float base_can[16];
+            for (int r = 0; r < 4; ++r)
+               for (int col = 0; col < 4; ++col)
+                  base_can[r * 4 + col] = tr ? base[col * 4 + r] : base[r * 4 + col];
             float sh[16];
-            BuildShiftedRef(base, sh, tr, dx, dy);
+            BuildShiftedRef(base_can, sh, tr, dx, dy);
             // Bytes that are neither the base nor base+shift came from a later upload, so they are
             // the new base. Our own store matches sh and leaves the base alone.
             if (memcmp(m, base, 64) != 0 && memcmp(m, sh, 64) != 0)
@@ -5468,21 +6756,26 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
                InterlockedExchange(&g_shit_base_frame[i], frame);
             }
          }
-         // 78: a dropped handle keeps every counter below (w/e must stay comparable with
-         // groupall=0) and withholds only the store; gad/gae say how much of the set that was.
          if (ga_drop == 0)
-            StickyPatchTracked(base, m, tr, dx, dy, frame, i, handle, h.offset);
-         ++written;
-         InterlockedIncrement(&g_shit_struct_wr);
-         InterlockedIncrement(&g_shit_frame_wr);
-         InterlockedIncrement64(&g_shit_writes);
-         InterlockedIncrement(&g_ref38_written);
-         if (i < kStickyTableMax)
-            InterlockedOr(&g_shit_wrote[i >> 5], (LONG)(1u << (i & 31)));
-         if (g_tab_gate != 0 && i < kStickyTableMax)
-            InterlockedOr(&g_gate_fw[i >> 5], (LONG)(1u << (i & 31)));   // 73: rate of mode 1
-         if (g_tablediag == 2)
-            StickyDiagCover(i, 1, nullptr);
+         {
+            if (i < kStickyTableMax)
+               InterlockedOr(&g_shit_wrote[i >> 5], (LONG)(1u << (i & 31)));
+            if (g_tab_gate != 0 && i < kStickyTableMax)
+               InterlockedOr(&g_gate_fw[i >> 5], (LONG)(1u << (i & 31)));   // 73: rate of mode 1
+            if (g_tablediag == 2)
+               StickyDiagCover(i, 1, nullptr);
+            float base_can[16];
+            for (int r = 0; r < 4; ++r)
+               for (int col = 0; col < 4; ++col)
+                  base_can[r * 4 + col] = tr ? base[col * 4 + r] : base[r * 4 + col];
+            StickyPatchTracked(base_can, m, tr, dx, dy, frame, i, handle, h.offset);
+            ++written;
+            InterlockedIncrement(&g_frame_geom_jit_writes[(uint32_t)frame & 15u]);
+            InterlockedIncrement(&g_shit_struct_wr);
+            InterlockedIncrement(&g_shit_frame_wr);
+            InterlockedIncrement64(&g_shit_writes);
+            InterlockedIncrement(&g_ref38_written);
+         }
          continue;
       }
       // 66 / 65 §5.2: three state identity, in this order.
@@ -5517,6 +6810,33 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
       }
       if (dref > ref_eps)
       {
+         // Recognize previous-frame-jittered copies of ref (ref + old_shift) as a valid match
+         // so persistent CB slots refresh cleanly to ref + shift(N) instead of counting as a miss.
+         for (int oi = 0; oi < 2; ++oi)
+         {
+            const bool tr_used = (oi == 0) ? transposed : !transposed;
+            float ucan[16];
+            for (int r = 0; r < 4; ++r)
+               for (int c = 0; c < 4; ++c)
+                  ucan[r * 4 + c] = tr_used ? m[c * 4 + r] : m[r * 4 + c];
+            if (!IsValidViewProj(ucan))
+               continue;
+            float udx = 0.0f, udy = 0.0f;
+            UnjitterViewProj(ucan, &udx, &udy);
+            if (fabsf(udx) <= 0.01f && fabsf(udy) <= 0.01f)
+            {
+               const float du = RefMaxDelta(ucan, ref);
+               if (du <= ref_eps)
+               {
+                  dref = du;
+                  flipped = (tr_used != transposed);
+                  break;
+               }
+            }
+         }
+      }
+      if (dref > ref_eps)
+      {
          // 68: one frame of staleness is still our matrix. The reference moves at most once per
          // frame and is taken from the table's own bytes, so a block uploaded before that adoption
          // holds ref(frame-1); under the exact identity test it then fails until the engine
@@ -5538,6 +6858,33 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
                   flip2 = true;
                }
             }
+            if (dp > ref_eps)
+            {
+               // 89: also accept 1-frame-stale persistent CB slots that still hold prev + old_shift
+               // during camera rotation.
+               for (int oi = 0; oi < 2; ++oi)
+               {
+                  const bool tr_used = (oi == 0) ? transposed : !transposed;
+                  float ucan[16];
+                  for (int r = 0; r < 4; ++r)
+                     for (int c = 0; c < 4; ++c)
+                        ucan[r * 4 + c] = tr_used ? m[c * 4 + r] : m[r * 4 + c];
+                  if (!IsValidViewProj(ucan))
+                     continue;
+                  float udx = 0.0f, udy = 0.0f;
+                  UnjitterViewProj(ucan, &udx, &udy);
+                  if (fabsf(udx) <= 0.01f && fabsf(udy) <= 0.01f)
+                  {
+                     const float du = RefMaxDelta(ucan, prev);
+                     if (du <= ref_eps)
+                     {
+                        dp = du;
+                        flip2 = (tr_used != transposed);
+                        break;
+                     }
+                  }
+               }
+            }
             if (dp <= ref_eps)
             {
                stale_fix = true;
@@ -5549,10 +6896,38 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
       }
       if (dref > ref_eps)
       {
+         // 91: dormant past-frame VP(N-k) (or VP(N-k)+old_shift) slot in the ring buffer.
+         // Leave untouched (do not overwrite with ref(N)+shift) and do not charge as a miss.
+         bool dormant_hist = false;
+         for (int oi = 0; oi < 2; ++oi)
+         {
+            const bool tr_used = (oi == 0) ? transposed : !transposed;
+            float ucan[16];
+            for (int r = 0; r < 4; ++r)
+               for (int c = 0; c < 4; ++c)
+                  ucan[r * 4 + c] = tr_used ? m[c * 4 + r] : m[r * 4 + c];
+            if (!IsValidViewProj(ucan))
+               continue;
+            float udx = 0.0f, udy = 0.0f;
+            UnjitterViewProj(ucan, &udx, &udy);
+            if (fabsf(udx) <= 0.01f && fabsf(udy) <= 0.01f)
+            {
+               if (MatchesJitHist(ucan, ref_eps) || SameCameraIntrinsics(ucan, ref))
+               {
+                  dormant_hist = true;
+                  break;
+               }
+            }
+         }
+         if (dormant_hist)
+            continue;
          InterlockedIncrement(&g_sticky_miss_content);
-      InterlockedIncrement64(&g_shit_miss);
-      InterlockedIncrement(&g_shit_win_miss);
-         InterlockedIncrement(&g_shit_frame_miss);
+         if (ga_drop == 0)
+         {
+            InterlockedIncrement64(&g_shit_miss);
+            InterlockedIncrement(&g_shit_win_miss);
+            InterlockedIncrement(&g_shit_frame_miss);
+         }
          // 69: how far the refused block sat from the reference: "near" (within 2%) is the same
          // camera a frame off or one of its sibling projections, anything further is foreign.
          if (dref <= 0.02f)
@@ -5623,19 +6998,363 @@ static int StickyDeliverTable(uint8_t* base, uint64_t region_offset, uint64_t re
       }
       // 56: the entries this frame really wrote, for tablediag. Set before the store so a block
       // written by a later map of the same frame is still one bit.
-      if (i < kStickyTableMax)
-         InterlockedOr(&g_shit_wrote[i >> 5], (LONG)(1u << (i & 31)));
-      if (g_tab_gate != 0 && i < kStickyTableMax)
-         InterlockedOr(&g_gate_fw[i >> 5], (LONG)(1u << (i & 31)));   // 73: rate of mode 1
-      if (g_tablediag == 2)
-         StickyDiagCover(i, 1, nullptr);   // 72
-      if (ga_drop == 0)   // 78: same rule, the counters below still run
+      if (ga_drop == 0)
+      {
+         if (i < kStickyTableMax)
+            InterlockedOr(&g_shit_wrote[i >> 5], (LONG)(1u << (i & 31)));
+         if (g_tab_gate != 0 && i < kStickyTableMax)
+            InterlockedOr(&g_gate_fw[i >> 5], (LONG)(1u << (i & 31)));   // 73: rate of mode 1
+         if (g_tablediag == 2)
+            StickyDiagCover(i, 1, nullptr);   // 72
          StickyPatchTracked(ref, m, transposed, dx, dy, frame, i, handle, h.offset);
-      ++written;
-      InterlockedIncrement(&g_shit_frame_wr);   // 68: see g_shit_frame_wr
-      InterlockedIncrement64(&g_shit_writes);
-      InterlockedIncrement(&g_ref38_written);   // keeps the "jit writes=" log line meaningful
+         ++written;
+         InterlockedIncrement(&g_frame_geom_jit_writes[(uint32_t)frame & 15u]);
+         InterlockedIncrement(&g_shit_frame_wr);   // 68: see g_shit_frame_wr
+         InterlockedIncrement64(&g_shit_writes);
+         InterlockedIncrement(&g_ref38_written);   // keeps the "jit writes=" log line meaningful
+      }
    }
+   return written;
+}
+
+// 93: Handle-level dynamic bump-cursor delivery. Scans 256B-aligned slots starting from a
+// thread-local bump cursor per handle, riding already-shifted breadcrumbs across worker threads
+// and strictly patching only fresh unjittered VP(N) slots (|dx_in| < 1e-5 && |dy_in| < 1e-5).
+struct TlHandleCursor
+{
+   uint64_t    handle = 0;
+   uint64_t    region_offset = 0;
+   const void* data = nullptr;
+   size_t      cursor = 0;
+   LONG        frame = -1;
+};
+
+static int DeliverHandle(uint8_t* base, uint64_t region_offset, uint64_t region_size,
+   const StickyHandleInfo& H, int hidx, bool write_discard, LONG frame, float dx, float dy)
+{
+   if (g_patch_off != 0 || g_deliver_off != 0 || g_sweep_sole != 0)
+      return 0;
+   // 94: always source per-frame jitter atomically from g_frame_jitter[frame & 15] so every
+   // worker thread patching frame uses the exact same (dx, dy) as DLSS.
+   if (!ComputeFrameMatJitDelta(frame, &dx, &dy))
+      return 0;
+   if ((dx == 0.0f && dy == 0.0f) || g_taa_cb_len < kRefWindow + 16 ||
+      base == nullptr || region_size < 64ull)
+      return 0;
+   if (InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0) != frame)
+      return 0;
+   if (!StickyRtAllowed(H.rt0))
+   {
+      InterlockedIncrement(&g_shit_rt_skip);
+      return 0;
+   }
+
+   float ref[16];
+   SnapshotJitRef(ref);
+   const float ax = fabsf(dx) * 1.5f + 0.001f;
+   const float ay = fabsf(dy) * 1.5f + 0.001f;
+   const float diag_tol_x = (ax > 0.002f) ? ax : 0.002f;
+   const float diag_tol_y = (ay > 0.002f) ? ay : 0.002f;
+   const float ref0  = ref[0];
+   const float ref5  = ref[5];
+   const float ref10 = ref[10];
+   const float ref15 = ref[15];
+   const float ref0_tol  = diag_tol_x * ((fabsf(ref0)  > 1.0f) ? fabsf(ref0)  : 1.0f);
+   const float ref5_tol  = diag_tol_y * ((fabsf(ref5)  > 1.0f) ? fabsf(ref5)  : 1.0f);
+   const float ref10_tol = 0.002f     * ((fabsf(ref10) > 1.0f) ? fabsf(ref10) : 1.0f);
+   const float ref15_tol = 0.002f     * ((fabsf(ref15) > 1.0f) ? fabsf(ref15) : 1.0f);
+   const float ref0_lo  = ref0  - ref0_tol;
+   const float ref0_hi  = ref0  + ref0_tol;
+   const float ref5_lo  = ref5  - ref5_tol;
+   const float ref5_hi  = ref5  + ref5_tol;
+   const float ref10_lo = ref10 - ref10_tol;
+   const float ref10_hi = ref10 + ref10_tol;
+   const float ref15_lo = ref15 - ref15_tol;
+   const float ref15_hi = ref15 + ref15_tol;
+   const float ref_eps = (float)g_ref_match_x1e6 * 1e-6f;
+   const bool tr = (H.transposed != 0);
+   // 105 v3: precompute both orientations (256 B on stack) so a pool mixing tr=0/tr=1 VP
+   // matrices, or a promoted overflow handle whose tr vote points to the other side, still
+   // matches and writes without any extra memory access inside the 256 B scan.
+   float shifted[2][16];
+   float shifted_tol[2][16];
+   BuildShiftedRef(ref, shifted[0], false, dx, dy);
+   BuildShiftedRef(ref, shifted[1], true, dx, dy);
+   for (int t = 0; t < 2; ++t)
+      for (int i = 0; i < 16; ++i)
+      {
+         const float a = fabsf(shifted[t][i]);
+         shifted_tol[t][i] = 1e-5f * ((a > 1.0f) ? a : 1.0f);
+      }
+   const int pref_t = tr ? 1 : 0;
+   const int alt_t = 1 - pref_t;
+
+   static thread_local TlHandleCursor tl_cursors[64] = {};
+   static thread_local int tl_cursor_next = 0;
+   TlHandleCursor* c = nullptr;
+   for (int i = 0; i < 64; ++i)
+   {
+      if (tl_cursors[i].handle == H.handle)
+      {
+         c = &tl_cursors[i];
+         break;
+      }
+      if (tl_cursors[i].handle == 0 && c == nullptr)
+         c = &tl_cursors[i];
+   }
+   if (c == nullptr)
+   {
+      c = &tl_cursors[tl_cursor_next & 63];
+      ++tl_cursor_next;
+   }
+   if (c->handle != H.handle)
+   {
+      c->handle = H.handle;
+      c->frame = -1;
+      c->data = nullptr;
+      c->region_offset = 0;
+      c->cursor = 0;
+   }
+
+   const size_t start_align = (size_t)(((region_offset + 255ull) & ~255ull) - region_offset);
+   const size_t reg_sz = (size_t)region_size;
+   if (c->frame != frame || c->data != (const void*)base || c->region_offset != region_offset || write_discard)
+   {
+      c->frame = frame;
+      c->data = (const void*)base;
+      c->region_offset = region_offset;
+      c->cursor = start_align;
+   }
+
+   // 96: Strictly size-based cursor-free bounded scan (local_max <= 256 KB or pub_frame+4 warmup),
+   // invariant to rt_slot rank swaps. Small handles (23-170 KB) use scan_cap = min(reg_sz,
+   // max(256 KB, align256(local_max + 128 KB))). Large handles (584 KB..1.53 MB) after warmup
+   // advance a tentative cand_cursor on breadcrumbs and commit it to c->cursor ONLY when seen_fresh
+   // is true, preventing non-VP unmaps from advancing c->cursor past valid slots without full scans.
+   const LONG pub_frame = InterlockedCompareExchange(&g_shit_pub_frame, 0, 0);
+   if (hidx >= 0 && hidx < kStickyHandlesMax &&
+       InterlockedCompareExchange(&g_hdl_logged_commit[hidx], 1, 0) == 0)
+   {
+      char hmsg[192];
+      sprintf_s(hmsg, "[Luma] SR: hdl tg=%ld idx=%d h=%08llX reg_sz=%llu rt=%u tr=%u max_off=%u",
+         (long)pub_frame, hidx, (unsigned long long)(H.handle & 0xFFFFFFFFull),
+         (unsigned long long)reg_sz, (unsigned)H.rt_slot, (unsigned)H.transposed,
+         (unsigned)H.max_off);
+      reshade::log::message(reshade::log::level::info, hmsg);
+   }
+   const LONG dyn_max = (hidx >= 0 && hidx < kStickyHandlesMax)
+      ? InterlockedCompareExchange(&g_hdl_max_off[hidx], 0, 0) : 0;
+   const size_t h_max_off = ((size_t)H.max_off > (size_t)dyn_max) ? (size_t)H.max_off : (size_t)dyn_max;
+   const size_t local_max = (h_max_off > (size_t)region_offset) ? (h_max_off - (size_t)region_offset) : 0;
+   const bool no_cursor = (local_max <= (size_t)262144) ||
+      (frame <= pub_frame + 4 && h_max_off <= (size_t)262144);
+   // 105 v2: complete 512 KB pre-lookahead bridge for both rt slots and a 128 KB post-fresh tail
+   // after the first fresh matrix is found (4x tighter than 512 KB with zero missed writes).
+   const size_t pre_lookahead = (size_t)524288;
+   const size_t post_fresh_tail = (size_t)65536;
+   size_t start = start_align;
+   size_t end = reg_sz;
+   if (no_cursor)
+   {
+      const size_t min_cap = (size_t)262144;
+      const size_t dyn_cap = (local_max + (size_t)131072 + (size_t)255) & ~(size_t)255;
+      const size_t raw_cap = (min_cap > dyn_cap) ? min_cap : dyn_cap;
+      end = (reg_sz < raw_cap) ? reg_sz : raw_cap;
+      c->cursor = start_align;
+   }
+   else
+   {
+      start = (c->cursor < reg_sz) ? c->cursor : start_align;
+      const size_t pre_end = start + pre_lookahead;
+      end = (pre_end < reg_sz) ? pre_end : reg_sz;
+   }
+
+   bool seen_fresh = false;
+   size_t cand_cursor = start;
+   int written = 0;
+   LONG64 local_already = 0;
+   size_t off = start;
+   for (; off + 64 <= end; off += 256)
+   {
+      _mm_prefetch(reinterpret_cast<const char*>(base + off + 1024), _MM_HINT_T0);
+      float* m = reinterpret_cast<float*>(base + off);
+      // 1-float prefilter (also rejects NaN via !(<=))
+      const float m0 = m[0];
+      if (!(m0 >= ref0_lo && m0 <= ref0_hi))
+         continue;
+      // 4-diagonal prefilter (diagonal elements are transpose-invariant)
+      const float m5 = m[5];
+      if (!(m5 >= ref5_lo && m5 <= ref5_hi))
+         continue;
+      const float m10 = m[10];
+      if (!(m10 >= ref10_lo && m10 <= ref10_hi))
+         continue;
+      const float m15 = m[15];
+      if (!(m15 >= ref15_lo && m15 <= ref15_hi))
+         continue;
+      // Already-shifted check first so ref+shift(frame) always rides breadcrumbs even when
+      // |dy * ref[15]| exceeds ref_eps. Check preferred orientation then the other one; each
+      // uses its own 2-element fast reject (transposed: 8,9; plain: 2,6).
+      bool is_shifted = false;
+      for (int t = pref_t; ; t = alt_t)
+      {
+         const int fi0 = t ? 8 : 2;
+         const int fi1 = t ? 9 : 6;
+         if (fabsf(m[fi0] - shifted[t][fi0]) <= shifted_tol[t][fi0] &&
+             fabsf(m[fi1] - shifted[t][fi1]) <= shifted_tol[t][fi1])
+         {
+            bool all = true;
+            for (int i = 0; i < 16; ++i)
+            {
+               if (i == fi0 || i == fi1)
+                  continue;
+               if (!(fabsf(m[i] - shifted[t][i]) <= shifted_tol[t][i]))
+               {
+                  all = false;
+                  break;
+               }
+            }
+            if (all)
+            {
+               is_shifted = true;
+               break;
+            }
+         }
+         if (t == alt_t)
+            break;
+      }
+      if (is_shifted)
+      {
+         ++local_already;
+         if (!no_cursor && !seen_fresh && local_already <= 24)
+         {
+            cand_cursor = off + 256;
+            const size_t next_end = cand_cursor + pre_lookahead;
+            if (next_end > end)
+               end = (next_end < reg_sz) ? next_end : reg_sz;
+         }
+         continue;
+      }
+      // 105 v4: no-division unjittered prefilter ahead of the 16-float canonical compare;
+      // rejects stale VP + shift(N-k) matrices in ~3 cycles instead of two StickyCanonDelta calls.
+      auto is_unjit_fast = [](const float* mm, bool t) -> bool {
+         const float l3sq = t
+            ? (mm[12] * mm[12] + mm[13] * mm[13] + mm[14] * mm[14])
+            : (mm[3] * mm[3] + mm[7] * mm[7] + mm[11] * mm[11]);
+         if (l3sq < 0.5f)
+            return true;
+         const float dx_dot = t
+            ? (mm[0] * mm[12] + mm[1] * mm[13] + mm[2] * mm[14])
+            : (mm[0] * mm[3] + mm[4] * mm[7] + mm[8] * mm[11]);
+         const float dy_dot = t
+            ? (mm[4] * mm[12] + mm[5] * mm[13] + mm[6] * mm[14])
+            : (mm[1] * mm[3] + mm[5] * mm[7] + mm[9] * mm[11]);
+         const float lim = 1e-5f * l3sq;
+         return (fabsf(dx_dot) < lim) && (fabsf(dy_dot) < lim);
+      };
+      float dref = 1.0f;
+      int use_t = pref_t;
+      bool matched = false;
+      if (is_unjit_fast(m, pref_t != 0))
+      {
+         dref = StickyCanonDelta(ref, m, pref_t != 0);
+         if (dref <= ref_eps)
+         {
+            matched = true;
+            use_t = pref_t;
+         }
+      }
+      if (!matched && is_unjit_fast(m, alt_t != 0))
+      {
+         dref = StickyCanonDelta(ref, m, alt_t != 0);
+         if (dref <= ref_eps)
+         {
+            matched = true;
+            use_t = alt_t;
+         }
+      }
+      if (!matched)
+         continue;
+      // Matched only unjittered canonicals, so the fresh check has already passed.
+      {
+         InterlockedIncrement64(&g_shit_covered);
+         InterlockedIncrement(&g_shit_win_cov);
+         InterlockedIncrement(&g_shit_frame_cov);
+         InterlockedIncrement(&g_shit_wd[(dref <= 1e-5f) ? 0 : 1]);
+         InterlockedIncrement(&g_shit_dw[(dref <= 1e-5f) ? 0 : 1]);
+         memcpy(m, shifted[use_t], 64);
+         ++written;
+         InterlockedIncrement(&g_frame_geom_jit_writes[(uint32_t)frame & 15u]);
+         InterlockedIncrement(&g_shit_frame_wr);
+         InterlockedIncrement64(&g_shit_writes);
+         InterlockedIncrement(&g_ref38_written);
+         InterlockedIncrement(&g_shit_hdl_rt_wr[H.rt_slot & 3]);
+         // 101: trigger overflow CB pool handle discovery before a known handle's writes reach
+         // the last 384 KB of a >= 1 MB pool.
+         const size_t abs_off_chk = (size_t)region_offset + off;
+         if (hidx >= 0 && hidx < 63 && reg_sz >= (size_t)1048576 &&
+             abs_off_chk >= reg_sz - (size_t)393216)
+         {
+            const LONG64 bit = (LONG64)(1ULL << hidx);
+            if ((InterlockedCompareExchange64(&g_ovf_probed_mask, 0, 0) & bit) == 0)
+            {
+               InterlockedOr64(&g_ovf_probed_mask, bit);
+               const LONG want_until = frame + 8;
+               LONG cur_u = InterlockedCompareExchange(&g_ovf_watch_until, 0, 0);
+               while (cur_u < want_until)
+               {
+                  const LONG prev_u = InterlockedCompareExchange(&g_ovf_watch_until, want_until, cur_u);
+                  if (prev_u == cur_u)
+                     break;
+                  cur_u = prev_u;
+               }
+               InterlockedExchange(&g_ovf_last_trigger, frame);
+            }
+         }
+         const bool first_fresh = !seen_fresh;
+         seen_fresh = true;
+         if (no_cursor)
+         {
+            if (off + (size_t)65536 >= end && end < reg_sz)
+            {
+               const size_t next_end = off + (size_t)131072;
+               end = (next_end < reg_sz) ? next_end : reg_sz;
+            }
+            const size_t abs_off = (size_t)region_offset + off;
+            if (hidx >= 0 && hidx < kStickyHandlesMax && abs_off <= (size_t)0x7FFFFFFFull)
+            {
+               LONG cur_max = InterlockedCompareExchange(&g_hdl_max_off[hidx], 0, 0);
+               while ((LONG)abs_off > cur_max)
+               {
+                  const LONG prev_max = InterlockedCompareExchange(&g_hdl_max_off[hidx], (LONG)abs_off, cur_max);
+                  if (prev_max == cur_max)
+                     break;
+                  cur_max = prev_max;
+               }
+            }
+         }
+         else
+         {
+            // 105: tighten the window to the post-fresh tail once the first fresh matrix is found,
+            // and only extend forward for subsequent fresh writes of the same Unmap batch.
+            const size_t want_end = off + 256 + post_fresh_tail;
+            const size_t clamped = (want_end < reg_sz) ? want_end : reg_sz;
+            if (first_fresh)
+               end = clamped;
+            else if (clamped > end)
+               end = clamped;
+         }
+      }
+   }
+   if (local_already > 0)
+   {
+      InterlockedAdd64(&g_shit_covered, local_already);
+      InterlockedExchangeAdd(&g_shit_win_cov, (LONG)local_already);
+      InterlockedExchangeAdd(&g_shit_frame_cov, (LONG)local_already);
+      InterlockedAdd64(&g_shit_already, local_already);
+   }
+   if (!no_cursor && seen_fresh)
+      c->cursor = cand_cursor;
    return written;
 }
 
@@ -5760,9 +7479,6 @@ static LONG g_p40_vp = 0;
 static LONG g_p40_slot_binds[kSlotProbeMax] = {};
 static LONG g_p40_slot_view[kSlotProbeMax] = {};
 static LONG g_p40_slot_vp[kSlotProbeMax] = {};
-static uint64_t g_p40_hit_rt[8] = {};
-static LONG g_p40_hit_rt_cnt[8] = {};
-static int g_p40_hit_rt_n = 0;
 // g_p42_rt (declared with the mode 38 switches) is filled by the mode 40 report: the pass that
 // carries the view projection most often.
 
@@ -5833,12 +7549,15 @@ static void ProbeSceneCbRef40Window(void* base, uint64_t region_offset, uint64_t
                if (g_p40_hit_rt[r] == bind.rt0)
                {
                   ++g_p40_hit_rt_cnt[r];
+                  if (bind.has_dsv != 0)
+                     g_p40_hit_rt_dsv[r] = 1;
                   known = true;
                }
             if (!known && g_p40_hit_rt_n < 8)
             {
                g_p40_hit_rt[g_p40_hit_rt_n] = bind.rt0;
                g_p40_hit_rt_cnt[g_p40_hit_rt_n] = 1;
+               g_p40_hit_rt_dsv[g_p40_hit_rt_n] = bind.has_dsv;
                ++g_p40_hit_rt_n;
             }
          }
@@ -5871,15 +7590,31 @@ static void LogP40Probe(void)
    if (g_p42_rt != 0)
       g_p42_sel[g_p42_sel_n++] = g_p42_rt;
    g_p42_big_n = 0;
+   const LONG p42_min = g_p42_all ? 1 : 2000;
    for (int r = 0; r < g_p40_hit_rt_n && g_p42_big_n < 8; ++r)
-      if (g_p40_hit_rt_cnt[r] >= (g_p42_all ? 1 : 2000))
+      if (g_p40_hit_rt_cnt[r] >= p42_min)
          g_p42_big[g_p42_big_n++] = g_p40_hit_rt[r];
+   if (g_p42_big_n > 0)
+   {
+      for (int r = 0; r < g_p40_hit_rt_n && g_p42_big_n < 8; ++r)
+         if (g_p40_hit_rt_cnt[r] < p42_min && g_p40_hit_rt_dsv[r] != 0)
+            g_p42_big[g_p42_big_n++] = g_p40_hit_rt[r];
+   }
    g_p40_binds = 0;
    g_p40_view = 0;
    g_p40_vp = 0;
-   g_p40_hit_rt_n = 0;
-   for (int r = 0; r < 8; ++r)
-      g_p40_hit_rt_cnt[r] = 0;
+   // 93: keep accumulating p40 RT hits until g_p42_big is actually promoted so slow/partial
+   // frames don't wipe counters right before promotion.
+   if (g_p42_big_n > 0)
+   {
+      g_p40_hit_rt_n = 0;
+      for (int r = 0; r < 8; ++r)
+      {
+         g_p40_hit_rt_cnt[r] = 0;
+         g_p40_hit_rt_dsv[r] = 0;
+      }
+      g_p40_warm_frames = 0;
+   }
    for (int s = 0; s < kSlotProbeMax; ++s)
    {
       g_p40_slot_binds[s] = 0;
@@ -6436,18 +8171,21 @@ static void ProbeUnmapBufferRegion(reshade::api::device* device, reshade::api::r
       g_matjit_mode == 37 || g_matjit_mode == 38 || g_matjit_mode == 40) && resource.handle != 0)
    {
       NoteDiagThread(g_diag_unmap_threads);
-      for (int i = 0; i < kMappedMax; ++i)
+      for (int i = 0; i < kTlMappedMax; ++i)
       {
-         if (g_mapped[i].handle != resource.handle)
+         if (tl_mapped[i].handle != resource.handle)
             continue;
-         void* bytes = g_mapped[i].data;
-         const uint64_t region_offset = g_mapped[i].offset;
-         const uint64_t region_size = g_mapped[i].size;
-         g_mapped[i].data = nullptr;
-         ++g_bind_unmap_events;
+         void* bytes = tl_mapped[i].data;
+         const uint64_t region_offset = tl_mapped[i].offset;
+         const uint64_t region_size = tl_mapped[i].size;
+         const bool write_discard = tl_mapped[i].write_discard;
+         tl_mapped[i].data = nullptr;
+         tl_mapped[i].write_discard = false;
+         InterlockedIncrement(&g_bind_unmap_events);
          if (bytes != nullptr && region_size != 0)
          {
-            const LONG frame = g_pass_frame_id;
+            const LONG frame = InterlockedCompareExchange(&g_pass_frame_id, 0, 0);
+            const LONG bp_gen = g_bind_progress_gen;
             int slot = -1;
             for (int h = 0; h < 8; ++h)
                if (g_bind_progress[h].handle == resource.handle)
@@ -6456,11 +8194,12 @@ static void ProbeUnmapBufferRegion(reshade::api::device* device, reshade::api::r
                   break;
                }
             BindHandleProgress& prog = g_bind_progress[(slot >= 0) ? slot : 0];
-            const bool fresh = (prog.handle != resource.handle || prog.frame != frame);
+            const bool fresh = (prog.handle != resource.handle || prog.frame != frame || prog.gen != bp_gen);
             if (fresh)
             {
                prog.handle = resource.handle;
                prog.frame = frame;
+               prog.gen = bp_gen;
                prog.total = 0;
                prog.written = 0;
                for (int b = 0; b < g_scene_bind_count; ++b)
@@ -6504,19 +8243,180 @@ static void ProbeUnmapBufferRegion(reshade::api::device* device, reshade::api::r
             // 0.667-rate screenshots came back with the ground collapsed to black (t2.bmp).
             // 69: scanwin.txt keeps both running inside the scan window as well; the sweep only
             // learns there (see g_scan_win).
-            const bool scan_delivery = (g_scan_win != 0 && g_sticky_enable == 2 && g_matjit_mode == 38);
-            if (g_sticky_enable == 2 && (g_sticky_identify == 0 || scan_delivery) && g_matjit_mode == 38)
+            // 98: When a live table is published and g_rescan_store == 0, PatchSceneCbRef38Window is
+            // learn-only (sweep_store == false), so keeping HandleRefreshRef + DeliverHandle active
+            // preserves single-writer delivery (zero w=0 gap) and supplies 0-frame-lag VP(frame) to
+            // RefAlreadyShifted during camera motion instead of 1-frame-stale TAA GPU readback.
+            const bool live_rescan_delivery = (g_rescan_store == 0 && g_sticky_enable == 2 &&
+               g_matjit_mode == 38 && StickyTableLive() != nullptr);
+            const bool scan_delivery = (g_scan_win != 0 && g_sticky_enable == 2 && g_matjit_mode == 38) ||
+               live_rescan_delivery;
+            if (g_sticky_enable == 2 && (g_sticky_identify == 0 || scan_delivery) &&
+               g_matjit_mode == 38 && !JitterForcedOff())
             {
-               StickyTableRefreshRef((uint8_t*)bytes, region_offset, region_size, resource.handle, frame);
-               float table_dx = 0.0f, table_dy = 0.0f;
-               if (ComputeMatJitDelta(&table_dx, &table_dy))
-                  StickyDeliverTable((uint8_t*)bytes, region_offset, region_size,
-                     resource.handle, frame, table_dx, table_dy);
+               StickyTable* live_tbl = StickyTableLive();
+               if (live_tbl != nullptr && live_tbl->handle_count > 0)
+               {
+                  int hidx = StickyFindHandleIndex(live_tbl, resource.handle);
+                  // 101: atomically promote a dynamically allocated overflow CB pool handle whose
+                  // candidate was observed bound to a P42Selected(rt0) draw during the watch window.
+                  if (hidx < 0 && region_size == 4194304ull &&
+                      frame <= InterlockedCompareExchange(&g_ovf_watch_until, 0, 0) + 8 &&
+                      InterlockedCompareExchange(&g_ovf_cand_count, 0, 0) > 0 &&
+                      InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0) == frame)
+                  {
+                     OverflowHandleCand cand = {};
+                     bool cand_hit = false;
+                     const LONG cnt = InterlockedCompareExchange(&g_ovf_cand_count, 0, 0);
+                     for (LONG ci = 0; ci < cnt && ci < kOverflowCandMax; ++ci)
+                        if (g_ovf_cands[ci].handle == resource.handle)
+                        {
+                           cand = g_ovf_cands[ci];
+                           cand_hit = true;
+                           break;
+                        }
+                     if (cand_hit)
+                     {
+                        float ref[16];
+                        float sdx = 0.0f, sdy = 0.0f;
+                        if (g_taa_cb_len >= kRefWindow + 16 && SnapshotJitRef(ref) &&
+                            ComputeFrameMatJitDelta(frame, &sdx, &sdy))
+                        {
+                           const float ref_eps = (float)g_ref_match_x1e6 * 1e-6f;
+                           const float ax = fabsf(sdx) * 1.5f + 0.001f;
+                           const float ay = fabsf(sdy) * 1.5f + 0.001f;
+                           const float diag_tol_x = (ax > 0.002f) ? ax : 0.002f;
+                           const float diag_tol_y = (ay > 0.002f) ? ay : 0.002f;
+                           const float r0 = ref[0], r5 = ref[5], r10 = ref[10], r15 = ref[15];
+                           const float r0_tol = diag_tol_x * ((fabsf(r0) > 1.0f) ? fabsf(r0) : 1.0f);
+                           const float r5_tol = diag_tol_y * ((fabsf(r5) > 1.0f) ? fabsf(r5) : 1.0f);
+                           const float r10_tol = 0.002f * ((fabsf(r10) > 1.0f) ? fabsf(r10) : 1.0f);
+                           const float r15_tol = 0.002f * ((fabsf(r15) > 1.0f) ? fabsf(r15) : 1.0f);
+                           const size_t start_align = (size_t)(((region_offset + 255ull) & ~255ull) - region_offset);
+                           const size_t reg_sz = (size_t)region_size;
+                           const size_t scan_end = (reg_sz < (size_t)1048576) ? reg_sz : (size_t)1048576;
+                           const uint8_t* ubytes = reinterpret_cast<const uint8_t*>(bytes);
+                           int tr0_hits = 0, tr1_hits = 0;
+                           for (size_t off = start_align; off + 64 <= scan_end &&
+                                tr0_hits < 2 && tr1_hits < 2; off += 256)
+                           {
+                              const float* m = reinterpret_cast<const float*>(ubytes + off);
+                              if (!(fabsf(m[0] - r0) <= r0_tol))
+                                 continue;
+                              if (!(fabsf(m[5] - r5) <= r5_tol) ||
+                                  !(fabsf(m[10] - r10) <= r10_tol) ||
+                                  !(fabsf(m[15] - r15) <= r15_tol))
+                                 continue;
+                              if (StickyShiftCached(m, frame, sdx, sdy))
+                                 continue;
+                              for (int t = 0; t < 2; ++t)
+                              {
+                                 const bool tr = (t != 0);
+                                 if (StickyCanonDelta(ref, m, tr) > ref_eps)
+                                    continue;
+                                 float can[16];
+                                 for (int r = 0; r < 4; ++r)
+                                    for (int col = 0; col < 4; ++col)
+                                       can[r * 4 + col] = tr ? m[col * 4 + r] : m[r * 4 + col];
+                                 float ux = 0.0f, uy = 0.0f;
+                                 UnjitterViewProj(can, &ux, &uy);
+                                 if (fabsf(ux) < 1e-5f && fabsf(uy) < 1e-5f)
+                                 {
+                                    if (tr)
+                                       ++tr1_hits;
+                                    else
+                                       ++tr0_hits;
+                                 }
+                              }
+                           }
+                           if (tr0_hits > 0 || tr1_hits > 0)
+                           {
+                              while (InterlockedCompareExchange(&g_ovf_append_lock, 1, 0) != 0)
+                                 YieldProcessor();
+                              int new_idx = -1;
+                              if (StickyFindHandleIndex(live_tbl, resource.handle) < 0 &&
+                                  live_tbl->handle_count < kStickyHandlesMax)
+                              {
+                                 new_idx = (int)live_tbl->handle_count;
+                                 StickyHandleInfo& nh = live_tbl->handles[new_idx];
+                                 memset(&nh, 0, sizeof(nh));
+                                 nh.handle = cand.handle;
+                                 nh.rt0 = cand.rt0;
+                                 nh.rt_slot = cand.rt_slot;
+                                 nh.transposed = (tr1_hits > tr0_hits) ? 1 : 0;
+                                 nh.max_off = 4194304u;
+                                 InterlockedExchange(&g_hdl_max_off[new_idx], 4194304);
+                                 InterlockedExchange(&g_hdl_logged_commit[new_idx], 0);
+                                 MemoryBarrier();
+                                 InterlockedIncrement(&live_tbl->handle_count);
+                              }
+                              MemoryBarrier();
+                              InterlockedExchange(&g_ovf_append_lock, 0);
+                              if (new_idx >= 0)
+                              {
+                                 // 105: remove the promoted handle from the candidate pool (swap-pop).
+                                 while (InterlockedCompareExchange(&g_ovf_cand_lock, 1, 0) != 0)
+                                    YieldProcessor();
+                                 const LONG pcnt = InterlockedCompareExchange(&g_ovf_cand_count, 0, 0);
+                                 const LONG pclamped = (pcnt < kOverflowCandMax) ? pcnt : kOverflowCandMax;
+                                 for (LONG ci = 0; ci < pclamped; ++ci)
+                                 {
+                                    if (g_ovf_cands[ci].handle == cand.handle)
+                                    {
+                                       const LONG last = pclamped - 1;
+                                       if (ci != last)
+                                          g_ovf_cands[ci] = g_ovf_cands[last];
+                                       InterlockedExchange(&g_ovf_cand_count, last);
+                                       break;
+                                    }
+                                 }
+                                 MemoryBarrier();
+                                 InterlockedExchange(&g_ovf_cand_lock, 0);
+                                 char omsg[192];
+                                 sprintf_s(omsg, "[Luma] SR: overflow handle promoted idx=%d h=%08llX rt=%u tr=%u reg_sz=%llu f=%ld",
+                                    new_idx, (unsigned long long)(cand.handle & 0xFFFFFFFFull),
+                                    (unsigned)cand.rt_slot,
+                                    (unsigned)((tr1_hits > tr0_hits) ? 1 : 0),
+                                    (unsigned long long)reg_sz, (long)frame);
+                                 reshade::log::message(reshade::log::level::info, omsg);
+                                 hidx = new_idx;
+                              }
+                           }
+                        }
+                     }
+                  }
+                  if (hidx >= 0)
+                  {
+                     InterlockedExchange(&g_shit_last_cov_frame, frame);
+                     if (hidx < 63)
+                        InterlockedOr64(&g_shit_hdl_seen, (LONG64)(1ULL << hidx));
+                     const StickyHandleInfo& hi = live_tbl->handles[hidx];
+                     // 102/110: overflow-promoted handles and secondary depth-bound passes (rt_slot >= 2) are
+                     // delivery-only; never let them latch the global reference matrix (HandleRefreshRef).
+                     const LONG base_hc = InterlockedCompareExchange(&g_ovf_base_handle_count, 0, 0);
+                     if ((base_hc <= 0 || hidx < base_hc) && hi.rt_slot <= 1)
+                        HandleRefreshRef((uint8_t*)bytes, region_offset, region_size, hi, frame, hidx);
+                     float table_dx = 0.0f, table_dy = 0.0f;
+                     const bool ref_latched = (InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0) == frame);
+                     if (ref_latched && ComputeFrameMatJitDelta(frame, &table_dx, &table_dy))
+                        DeliverHandle((uint8_t*)bytes, region_offset, region_size,
+                           hi, hidx, write_discard, frame, table_dx, table_dy);
+                  }
+               }
+               else
+               {
+                  StickyTableRefreshRef((uint8_t*)bytes, region_offset, region_size, resource.handle, frame);
+                  float table_dx = 0.0f, table_dy = 0.0f;
+                  if (InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0) == frame &&
+                      ComputeFrameMatJitDelta(frame, &table_dx, &table_dy))
+                     StickyDeliverTable((uint8_t*)bytes, region_offset, region_size,
+                        resource.handle, frame, table_dx, table_dy);
+               }
             }
             if (g_patch_every_map || g_force_sweep_map != 0 || (fresh && prog.written < prog.total))
             {
                float dx = 0.0f, dy = 0.0f;
-               if (ComputeMatJitDelta(&dx, &dy))
+               if (ComputeFrameMatJitDelta(frame, &dx, &dy))
                {
                   if (g_matjit_mode == 13 || g_matjit_mode == 16 || g_matjit_mode == 17 ||
                      g_matjit_mode == 18 || g_matjit_mode == 19 || g_matjit_mode == 20 ||
@@ -7012,6 +8912,7 @@ static volatile LONG g_up_no_capture = 0;
 static volatile LONG g_up_cooldown = 0;
 static volatile LONG g_up_no_rtv = 0;
 static volatile LONG g_up_size = 0;
+static volatile LONG g_up_size_tol = 0;   // 86: composite size within the 2 px tolerance
 static volatile LONG g_up_settings = 0;
 static volatile LONG g_up_draw_fail = 0;
 // Debug: jitter_on.txt mode 0 = off, 1 = real sub-pixel offset, 2 = go through the same
@@ -7085,6 +8986,99 @@ static com_ptr<T> AdoptComPtr(T* object)
    return com_ptr<T>(object, true);
 }
 
+// HDR10 color space guard: the game resets the swapchain color space to G22_NONE_P709 right
+// after CreateSwapChainForHwnd (0x1402EF297) when its own HDR option is off. Re-assert PQ/BT.2020
+// (or G22 in SDR mode) and HDR10 metadata before presenting whenever it drifts or after init.
+static void EnforceHdr10SwapchainState(DeviceData& device_data, reshade::api::swapchain* swapchain, bool force_apply)
+{
+   if (swapchain_format_upgrade_type != TextureFormatUpgradesType::AllowedEnabled ||
+       swapchain_upgrade_type != SwapchainUpgradeType::HDR10)
+      return;
+   if (swapchain == nullptr)
+   {
+      if (device_data.swapchains.empty())
+         return;
+      swapchain = *device_data.swapchains.begin();
+   }
+
+   const bool want_hdr10 = hdr_enabled_display && cb_luma_global_settings.DisplayMode != DisplayModeType::SDR;
+   const DXGI_COLOR_SPACE_TYPE want_dxgi = want_hdr10
+      ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+      : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+   const reshade::api::color_space want_rs = want_hdr10
+      ? reshade::api::color_space::hdr10_st2084
+      : reshade::api::color_space::srgb_nonlinear;
+
+   static float s_last_paper = -1.f;
+   static float s_last_peak = -1.f;
+   const bool meta_changed = s_hdr_paper_white != s_last_paper || s_hdr_peak_white != s_last_peak;
+   const LONG countdown = InterlockedCompareExchange(&g_hdr10_sc_enforce_countdown, 0, 0);
+   bool cs_mismatch = false;
+   if (swapchain != nullptr)
+      cs_mismatch = swapchain->get_color_space() != want_rs;
+   const bool enforce_cs = force_apply || countdown > 0 || cs_mismatch;
+   if (!enforce_cs && !meta_changed)
+      return;
+   if (countdown > 0)
+      InterlockedDecrement(&g_hdr10_sc_enforce_countdown);
+
+   IDXGISwapChain* native_swapchain = swapchain != nullptr ? (IDXGISwapChain*)swapchain->get_native() : nullptr;
+   if (native_swapchain == nullptr)
+      return;
+   com_ptr<IDXGISwapChain3> swapchain3;
+   HRESULT hr_cs = S_OK;
+   if (FAILED(native_swapchain->QueryInterface(&swapchain3)) || swapchain3.get() == nullptr)
+      return;
+
+   bool did_set_cs = false;
+   if (enforce_cs)
+   {
+      hr_cs = swapchain3->SetColorSpace1(want_dxgi);
+      if (SUCCEEDED(hr_cs))
+      {
+         constexpr GUID kSkidCs = { 0x18b57e4, 0x1493, 0x4953, { 0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5 } };
+         swapchain3->SetPrivateData(kSkidCs, sizeof(want_dxgi), &want_dxgi);
+         did_set_cs = true;
+         if (g_main_effect_runtime != nullptr)
+            g_main_effect_runtime->set_color_space(want_rs);
+      }
+   }
+
+   HRESULT meta_hr = S_OK;
+   if (want_hdr10 && (enforce_cs || meta_changed))
+   {
+      com_ptr<IDXGISwapChain4> swapchain4;
+      meta_hr = native_swapchain->QueryInterface(&swapchain4);
+      if (SUCCEEDED(meta_hr) && swapchain4.get() != nullptr)
+      {
+         DXGI_HDR_METADATA_HDR10 meta = {};
+         // Standard BT.2020 primaries and D65 white point (units of 1/50000).
+         meta.RedPrimary[0] = 35400;   meta.RedPrimary[1] = 14600;
+         meta.GreenPrimary[0] = 8500;  meta.GreenPrimary[1] = 39850;
+         meta.BluePrimary[0] = 6550;   meta.BluePrimary[1] = 2300;
+         meta.WhitePoint[0] = 15635;   meta.WhitePoint[1] = 16450;
+         float peak_clamped = s_hdr_peak_white;
+         if (peak_clamped < 400.f) peak_clamped = 400.f;
+         if (peak_clamped > 10000.f) peak_clamped = 10000.f;
+         meta.MaxMasteringLuminance = (UINT)peak_clamped; // units of 1 nit
+         meta.MinMasteringLuminance = 10;                 // units of 0.0001 nit => 0.001 nit
+         float peak_meta = s_hdr_peak_white > 0.f ? s_hdr_peak_white : 0.f;
+         if (peak_meta > 65535.f) peak_meta = 65535.f;
+         float paper_meta = s_hdr_paper_white > 0.f ? s_hdr_paper_white : 0.f;
+         if (paper_meta > 65535.f) paper_meta = 65535.f;
+         meta.MaxContentLightLevel = (UINT16)peak_meta;      // units of 1 nit
+         meta.MaxFrameAverageLightLevel = (UINT16)paper_meta; // units of 1 nit
+         meta_hr = swapchain4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
+      }
+      else
+         meta_hr = E_NOINTERFACE;
+   }
+   s_last_paper = s_hdr_paper_white;
+   s_last_peak = s_hdr_peak_white;
+
+}
+
+
 struct TemplateGameDeviceData final : public GameDeviceData
 {
    bool has_drawn_tonemap = false;
@@ -7126,6 +9120,13 @@ struct TemplateGameDeviceData final : public GameDeviceData
       // t1 instead (the engine's own composite shader only ever used t0).
       com_ptr<ID3D11Texture2D> composite_params;
       com_ptr<ID3D11ShaderResourceView> composite_params_srv;
+
+      // Pre-linearized composite source (R16G16B16A16_FLOAT) + UAV + lazily compiled CS.
+      com_ptr<ID3D11Texture2D> linear_in;
+      com_ptr<ID3D11UnorderedAccessView> linear_in_uav;
+      ID3D11Texture2D* linear_in_uav_owner = nullptr;
+      com_ptr<ID3D11ComputeShader> linearize_cs;
+      bool linearize_cs_failed = false;
    };
    UpscaleState upscale;
 
@@ -7292,6 +9293,21 @@ public:
       device_data.game = new TemplateGameDeviceData;
    }
 
+   void OnInitDevice(ID3D11Device* native_device, DeviceData& device_data) override
+   {
+      // RC-M2: seed the sampler mip LOD bias for the current render scale (sr_rate.txt is read
+      // in OnLoad, before the device is created); OnPresent keeps it in sync afterwards.
+      const bool sr_active = (device_data.sr_type != SR::Type::None) && (s_view_scale > 0.05f) && (s_view_scale < 0.99f);
+      device_data.texture_mip_lod_bias_offset = sr_active ? ComputeConservativeSrMipLodBias(s_view_scale) : 0.0f;
+   }
+
+   void OnInitSwapchain(reshade::api::swapchain*) override
+   {
+      if (swapchain_format_upgrade_type == TextureFormatUpgradesType::AllowedEnabled &&
+          swapchain_upgrade_type == SwapchainUpgradeType::HDR10)
+         InterlockedExchange(&g_hdr10_sc_enforce_countdown, 8);
+   }
+
    // Sends the previous frame's camera to the TAA replacement shader through Luma's
    // per pass cbuffer (the shader reads "current" from the engine's own b0).
    void UpdateLumaInstanceDataCB(CB::LumaInstanceDataPadded& data, CommandListData& cmd_list_data, DeviceData& device_data) override
@@ -7307,9 +9323,26 @@ public:
       // DLSS convention (+x right, +y up), render pixels. The motion vectors reconstruct the
       // world from the depth of the jittered render, so they carry the jitter as if it were
       // camera motion; the shader subtracts this again to avoid compensating it twice.
-      data.GameData.JitterPx = { game_device_data.jitter_px[0] * g_mv_jitter_factor,
-                                 game_device_data.jitter_px[1] * g_mv_jitter_factor };
-      data.GameData.MvSize = { device_data.render_resolution.x, device_data.render_resolution.y };
+      const LONG cur_frame = InterlockedCompareExchange(&g_pass_frame_id, 0, 0);
+      if (JitterForcedOff() ||
+          (g_jitter_via_matrix && InterlockedCompareExchange(&g_frame_geom_jit_writes[(uint32_t)cur_frame & 15u], 0, 0) == 0))
+         data.GameData.JitterPx = { 0.0f, 0.0f };
+      else
+      {
+         float jx = game_device_data.jitter_px[0];
+         float jy = game_device_data.jitter_px[1];
+         float fjx = 0.0f, fjy = 0.0f;
+         if (GetFrameJitterPx((uint32_t)cur_frame, fjx, fjy))
+         {
+            jx = fjx;
+            jy = fjy;
+         }
+         data.GameData.JitterPx = { jx * g_mv_jitter_factor,
+                                    jy * g_mv_jitter_factor };
+      }
+      const float mv_w = (game_device_data.upscale.scene_w >= 32) ? (float)game_device_data.upscale.scene_w : device_data.render_resolution.x;
+      const float mv_h = (game_device_data.upscale.scene_h >= 32) ? (float)game_device_data.upscale.scene_h : device_data.render_resolution.y;
+      data.GameData.MvSize = { mv_w, mv_h };
       data.GameData.PrevCamValid = cam.valid ? 1.f : 0.f;
       // Pad0 doubles as "the GPU side camera history holds a usable previous frame", which
       // is the readback free path the shader prefers.
@@ -7445,7 +9478,9 @@ public:
    }
 
    bool CaptureUpscaleInputs(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context,
-                             TemplateGameDeviceData& game_device_data, std::function<void()>* original_draw_dispatch_func)
+                             TemplateGameDeviceData& game_device_data,
+                             CommandListData& cmd_list_data, DeviceData& device_data,
+                             bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func)
    {
       com_ptr<ID3D11RenderTargetView> rtvs[3];
       native_device_context->OMGetRenderTargets(3, &rtvs[0], nullptr);
@@ -7456,6 +9491,22 @@ public:
       if (rtvs[2].get() != nullptr) rtvs[2]->GetResource(&depth_resource);
 
       auto& state = game_device_data.upscale;
+
+      // Resolve the TAA targets before the draw so the instance cbuffer and the
+      // replacement shader both see this frame's real render size.
+      com_ptr<ID3D11Texture2D> mv_texture;
+      com_ptr<ID3D11Texture2D> depth_texture;
+      D3D11_TEXTURE2D_DESC mv_desc = {};
+      D3D11_TEXTURE2D_DESC depth_desc = {};
+      if (mv_resource.get() != nullptr && SUCCEEDED(mv_resource->QueryInterface(&mv_texture)))
+         mv_texture->GetDesc(&mv_desc);
+      if (depth_resource.get() != nullptr && SUCCEEDED(depth_resource->QueryInterface(&depth_texture)))
+         depth_texture->GetDesc(&depth_desc);
+      if (mv_desc.Width >= 32 && mv_desc.Height >= 32)
+      {
+         state.scene_w = mv_desc.Width;
+         state.scene_h = mv_desc.Height;
+      }
 
       // Camera history, GPU side: hand last frame's copy to the replacement shader (t2) so
       // it can reproject against the previous camera without any CPU readback.
@@ -7470,6 +9521,12 @@ public:
          ID3D11ShaderResourceView* bind = state.cam_persist_srv.get();
          native_device_context->PSSetShaderResources(2, 1, &bind);
       }
+
+      // Replacing the draw skips core's SetLumaConstantBuffers (core returns early on
+      // DrawOrDispatchOverrideType::Replaced), so bind cb12 LumaData explicitly here.
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data,
+                             reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData);
+      updated_cbuffers = true;
 
       if (original_draw_dispatch_func != nullptr)
          (*original_draw_dispatch_func)();
@@ -7489,15 +9546,9 @@ public:
       if (mv_resource.get() == nullptr || depth_resource.get() == nullptr)
          return false;
 
-      com_ptr<ID3D11Texture2D> mv_texture;
-      com_ptr<ID3D11Texture2D> depth_texture;
-      if (FAILED(mv_resource->QueryInterface(&mv_texture)) || FAILED(depth_resource->QueryInterface(&depth_texture)))
+      if (mv_texture.get() == nullptr || depth_texture.get() == nullptr)
          return false;
 
-      D3D11_TEXTURE2D_DESC mv_desc = {};
-      D3D11_TEXTURE2D_DESC depth_desc = {};
-      mv_texture->GetDesc(&mv_desc);
-      depth_texture->GetDesc(&depth_desc);
       if (mv_desc.Width < 32 || mv_desc.Height < 32)
          return false;
 
@@ -7532,6 +9583,10 @@ public:
       state.upscale_out.reset();
       state.upscale_srv.reset();
       state.upscale_srv_owner = nullptr;
+      // Drop the pre-linearized input with the rest of the upscale state.
+      state.linear_in.reset();
+      state.linear_in_uav.reset();
+      state.linear_in_uav_owner = nullptr;
       state.logged = false;
 
       auto impl_it = sr_implementations.find(device_data.sr_type);
@@ -7595,11 +9650,17 @@ public:
       D3D11_TEXTURE2D_DESC out_desc = {};
       out_texture->GetDesc(&out_desc);
       state.composite_target = out_texture.get(); // DIAG (HDR): sample it back in OnPresent
-      if (out_desc.Width <= state.scene_w || out_desc.Height <= state.scene_h)
+      // 86: a 4K output is not an exact multiple of the view size, so a 1-2 px shortfall is
+      // rounding, not "this pass is not the final composite" (noCapture was 82% of the frames
+      // on the 4K machine). Keep a 2 px tolerance and count the near misses apart, so a run can
+      // tell a rounding miss from a real one.
+      if (out_desc.Width + 2 <= state.scene_w || out_desc.Height + 2 <= state.scene_h)
       {
          InterlockedIncrement(&g_up_size);
          return false;
       }
+      if (out_desc.Width <= state.scene_w || out_desc.Height <= state.scene_h)
+         InterlockedIncrement(&g_up_size_tol);
 
       ID3D11ShaderResourceView* raw_source_srv = nullptr;
       native_device_context->PSGetShaderResources(0, 1, &raw_source_srv);
@@ -7611,6 +9672,112 @@ public:
       source_srv->GetResource(&source_resource);
       if (source_resource.get() == nullptr)
          return false;
+
+
+      // Linearize the gamma 2.2 composite source into an R16G16B16A16_FLOAT texture with a
+      // tiny lazily compiled compute shader so DLSS consumes linear HDR input. The composite
+      // shader is then told the input is already linear via the magic value 12346 in
+      // display_params[7]. Any failure keeps the original source.
+      bool linearized_ok = false;
+      if (state.linearize_cs.get() == nullptr && !state.linearize_cs_failed)
+      {
+         static const char* const kLinearizeCsSource =
+            "Texture2D<float4> tSrc : register(t0);\n"
+            "RWTexture2D<float4> uDst : register(u0);\n"
+            "[numthreads(8,8,1)]\n"
+            "void main(uint3 id : SV_DispatchThreadID) {\n"
+            "    uint w, h; uDst.GetDimensions(w, h);\n"
+            "    if (id.x >= w || id.y >= h) return;\n"
+            "    float4 c = tSrc.Load(int3(id.xy, 0));\n"
+            "    uDst[id.xy] = float4(pow(max(c.rgb, 0.0), 2.2), c.a);\n"
+            "}\n";
+         HMODULE linearize_compiler = LoadLibraryA("d3dcompiler_47.dll");
+         if (linearize_compiler != nullptr)
+         {
+            typedef HRESULT (WINAPI *LinearizeD3DCompileFn)(LPCVOID, SIZE_T, LPCSTR,
+               const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT,
+               ID3DBlob**, ID3DBlob**);
+            LinearizeD3DCompileFn linearize_compile = (LinearizeD3DCompileFn)(void*)GetProcAddress(linearize_compiler, "D3DCompile");
+            ID3DBlob* linearize_blob = nullptr;
+            ID3DBlob* linearize_errs = nullptr;
+            if (linearize_compile != nullptr &&
+                SUCCEEDED(linearize_compile(kLinearizeCsSource, strlen(kLinearizeCsSource), "linearize.cs",
+                   nullptr, nullptr, "main", "cs_5_0", 0, 0, &linearize_blob, &linearize_errs)) &&
+                linearize_blob != nullptr)
+            {
+               com_ptr<ID3DBlob> linearize_blob_holder = AdoptComPtr(linearize_blob);
+               if (FAILED(native_device->CreateComputeShader(linearize_blob->GetBufferPointer(),
+                  linearize_blob->GetBufferSize(), nullptr, &state.linearize_cs)))
+                  state.linearize_cs.reset();
+            }
+            if (linearize_errs != nullptr)
+               linearize_errs->Release();
+            if (state.linearize_cs.get() == nullptr)
+               state.linearize_cs_failed = true;
+         }
+         else
+         {
+            state.linearize_cs_failed = true;
+         }
+      }
+      if (state.linearize_cs.get() != nullptr)
+      {
+         D3D11_TEXTURE2D_DESC linearize_src_desc = {};
+         com_ptr<ID3D11Texture2D> linearize_src_tex;
+         if (SUCCEEDED(source_resource->QueryInterface(&linearize_src_tex)) && linearize_src_tex.get() != nullptr)
+         {
+            linearize_src_tex->GetDesc(&linearize_src_desc);
+            const UINT linearize_src_w = linearize_src_desc.Width;
+            const UINT linearize_src_h = linearize_src_desc.Height;
+            if (linearize_src_w > 0 && linearize_src_h > 0 &&
+                EnsureTexture(native_device, state.linear_in, DXGI_FORMAT_R16G16B16A16_FLOAT, linearize_src_w, linearize_src_h,
+                   D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS))
+            {
+               if (state.linear_in_uav.get() == nullptr || state.linear_in_uav_owner != state.linear_in.get())
+               {
+                  state.linear_in_uav.reset();
+                  D3D11_UNORDERED_ACCESS_VIEW_DESC linearize_uav_desc = {};
+                  linearize_uav_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                  linearize_uav_desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                  linearize_uav_desc.Texture2D.MipSlice = 0;
+                  if (SUCCEEDED(native_device->CreateUnorderedAccessView(state.linear_in.get(),
+                     &linearize_uav_desc, &state.linear_in_uav)))
+                     state.linear_in_uav_owner = state.linear_in.get();
+               }
+               if (state.linear_in_uav.get() != nullptr)
+               {
+                  ID3D11ComputeShader* linearize_saved_cs = nullptr;
+                  ID3D11ShaderResourceView* linearize_saved_cs_srv = nullptr;
+                  ID3D11UnorderedAccessView* linearize_saved_cs_uav = nullptr;
+                  native_device_context->CSGetShader(&linearize_saved_cs, nullptr, nullptr);
+                  native_device_context->CSGetShaderResources(0, 1, &linearize_saved_cs_srv);
+                  native_device_context->CSGetUnorderedAccessViews(0, 1, &linearize_saved_cs_uav);
+                  ID3D11ShaderResourceView* linearize_src_raw = source_srv.get();
+                  ID3D11UnorderedAccessView* linearize_uav_raw = state.linear_in_uav.get();
+                  ID3D11ShaderResourceView* linearize_null_srv = nullptr;
+                  ID3D11UnorderedAccessView* linearize_null_uav = nullptr;
+                  native_device_context->CSSetShader(state.linearize_cs.get(), nullptr, 0);
+                  native_device_context->CSSetShaderResources(0, 1, &linearize_src_raw);
+                  native_device_context->CSSetUnorderedAccessViews(0, 1, &linearize_uav_raw, nullptr);
+                  native_device_context->Dispatch((linearize_src_w + 7) / 8, (linearize_src_h + 7) / 8, 1);
+                  // Unbind both before DLSS reads linear_in as an SRV: D3D11 silently refuses a
+                  // resource that is still bound as a UAV.
+                  native_device_context->CSSetUnorderedAccessViews(0, 1, &linearize_null_uav, nullptr);
+                  native_device_context->CSSetShaderResources(0, 1, &linearize_null_srv);
+                  native_device_context->CSSetShader(linearize_saved_cs, nullptr, 0);
+                  native_device_context->CSSetShaderResources(0, 1, &linearize_saved_cs_srv);
+                  native_device_context->CSSetUnorderedAccessViews(0, 1, &linearize_saved_cs_uav, nullptr);
+                  if (linearize_saved_cs != nullptr)
+                     linearize_saved_cs->Release();
+                  if (linearize_saved_cs_srv != nullptr)
+                     linearize_saved_cs_srv->Release();
+                  if (linearize_saved_cs_uav != nullptr)
+                     linearize_saved_cs_uav->Release();
+                  linearized_ok = true;
+               }
+            }
+         }
+      }
 
       const UINT out_w = out_desc.Width;
       const UINT out_h = out_desc.Height;
@@ -7652,7 +9819,8 @@ public:
       settings_data.mvs_jittered = false;
       settings_data.mvs_x_scale = 1.f;
       settings_data.mvs_y_scale = 1.f;
-      settings_data.auto_exposure = false;
+      settings_data.auto_exposure = true;
+      settings_data.use_firefly_swatter = true;
       settings_data.render_preset = dlss_render_preset;
 
       if (!sr_it->second->UpdateSettings(instance_data, native_device_context, settings_data))
@@ -7665,7 +9833,7 @@ public:
       native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, no_rtvs, nullptr);
 
       SR::SuperResolutionImpl::DrawData draw_data;
-      draw_data.source_color = source_resource.get();
+      draw_data.source_color = linearized_ok ? state.linear_in.get() : source_resource.get();
       draw_data.output_color = state.upscale_out.get();
       draw_data.motion_vectors = state.mv_copy.get();
       draw_data.depth_buffer = state.depth_copy.get();
@@ -7682,13 +9850,26 @@ public:
 #endif
       // FSR RCAS strength, from the Luma panel "FSR Sharpness" slider (DLSS ignores it).
       draw_data.user_sharpness = fsr_sharpness;
-      // Unit calibration (measured 2026-11-28 with a static scene): the geometry moves by
-      // jitter_px *render* pixels (16 px request -> 21 output px at 1.30x), but DLSS here
-      // compensates in *output* pixels - the flicker minimum sits exactly at render/output
-      // (0.768 at this render scale; 1.0 was ~60% worse, 0.5 and 0.9 clearly worse too).
-      const float jitter_to_dlss = (out_w > 0) ? (float)state.scene_w / (float)out_w : 1.0f;
-      draw_data.jitter_x = game_device_data.jitter_px[0] * g_dlss_jitter_factor * jitter_to_dlss;
-      draw_data.jitter_y = game_device_data.jitter_px[1] * g_dlss_jitter_factor_y * jitter_to_dlss;
+      const LONG cur_frame = InterlockedCompareExchange(&g_pass_frame_id, 0, 0);
+      if (JitterForcedOff() ||
+          (g_jitter_via_matrix && InterlockedCompareExchange(&g_frame_geom_jit_writes[(uint32_t)cur_frame & 15u], 0, 0) == 0))
+      {
+         draw_data.jitter_x = 0.0f;
+         draw_data.jitter_y = 0.0f;
+      }
+      else
+      {
+         float jx = game_device_data.jitter_px[0];
+         float jy = game_device_data.jitter_px[1];
+         float fjx = 0.0f, fjy = 0.0f;
+         if (GetFrameJitterPx((uint32_t)cur_frame, fjx, fjy))
+         {
+            jx = fjx;
+            jy = fjy;
+         }
+         draw_data.jitter_x = jx * g_dlss_jitter_factor;
+         draw_data.jitter_y = jy * g_dlss_jitter_factor_y;
+      }
 #if DEVELOPMENT
       {
          static int s_jit_log_tick = 0;
@@ -7722,6 +9903,7 @@ public:
          return false;
       }
 
+
       // Hand the full size result to the engine: its composite now reads a 2560x1440
       // texture and writes it 1:1, so its "upscale" degenerates into a plain copy.
       ID3D11ShaderResourceView* replacement_srv = state.upscale_srv.get();
@@ -7739,15 +9921,27 @@ public:
          // scene colour, because the game's own RTV carries the encoding. Measured on
          // 2026-12-02: encoding sRGB here on top of that RTV was a full encode too bright
          // (mean 168.5 against the untouched game's 108.8).
+         // tDisplay pixel 0 x: 0 = SDR (gamma 2.2 out, G22_NONE_P709), 1 = HDR10 BT.2020 PQ,
+         // 2 = scRGB linear. SDR wins whenever the swapchain was not upgraded, the game/panel
+         // is in SDR or the desktop is not in HDR.
+         float composite_display_mode = 0.0f;
+         if (!g_no_swapchain_upgrade && hdr_enabled_display &&
+             cb_luma_global_settings.DisplayMode != DisplayModeType::SDR)
+         {
+            if (swapchain_upgrade_type == SwapchainUpgradeType::HDR10)
+               composite_display_mode = 1.0f;
+            else if (swapchain_upgrade_type == SwapchainUpgradeType::scRGB)
+               composite_display_mode = 2.0f;
+         }
          const float display_params[8] = {
-            (float)(g_no_swapchain_upgrade ? 0 : (int)cb_luma_global_settings.DisplayMode),
+            composite_display_mode,
             s_hdr_paper_white,
             s_hdr_peak_white,
             12345.f,
             s_hdr_contrast,
             s_hdr_gamma,
             (float)s_hdr_tonemap,
-            12345.f };
+            linearized_ok ? 12346.f : 12345.f };
          native_device_context->UpdateSubresource(state.composite_params.get(), 0, nullptr, display_params, 0, 0);
 #if DEVELOPMENT
          // Once per session: proves the 2x1 texture really carries the picture parameters, so a
@@ -7942,9 +10136,26 @@ public:
 #endif
       // FSR RCAS strength, from the Luma panel "FSR Sharpness" slider (DLSS ignores it).
       draw_data.user_sharpness = fsr_sharpness;
-      const float jitter_to_dlss = (out_w > 0) ? (float)scene_w / (float)out_w : 1.0f;
-      draw_data.jitter_x = game_device_data.jitter_px[0] * g_dlss_jitter_factor * jitter_to_dlss;
-      draw_data.jitter_y = game_device_data.jitter_px[1] * g_dlss_jitter_factor_y * jitter_to_dlss;
+      const LONG cur_frame = InterlockedCompareExchange(&g_pass_frame_id, 0, 0);
+      if (JitterForcedOff() ||
+          (g_jitter_via_matrix && InterlockedCompareExchange(&g_frame_geom_jit_writes[(uint32_t)cur_frame & 15u], 0, 0) == 0))
+      {
+         draw_data.jitter_x = 0.0f;
+         draw_data.jitter_y = 0.0f;
+      }
+      else
+      {
+         float jx = game_device_data.jitter_px[0];
+         float jy = game_device_data.jitter_px[1];
+         float fjx = 0.0f, fjy = 0.0f;
+         if (GetFrameJitterPx((uint32_t)cur_frame, fjx, fjy))
+         {
+            jx = fjx;
+            jy = fjy;
+         }
+         draw_data.jitter_x = jx * g_dlss_jitter_factor;
+         draw_data.jitter_y = jy * g_dlss_jitter_factor_y;
+      }
       // One frame of history reset right after an in-place graph rebuild (see above).
       draw_data.reset = InterlockedCompareExchange(&s_sr_reset_pending, 0, 0) != 0;
       if (draw_data.reset)
@@ -8003,6 +10214,7 @@ public:
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
       auto& game_device_data = GetGameDeviceData(device_data);
+
 
 #if DEVELOPMENT
       // Cost split probe: measures the submit span and our own overhead per draw.
@@ -8096,15 +10308,30 @@ public:
       // because that is the only configuration that both moves the picture and stays alive.
       if (g_matjit_mode == 24 || g_matjit_mode >= 25)
       {
-         const LONG draw_index = InterlockedIncrement(&g_patch_draw_index) - 1;
-         if (draw_index == 0)
-            ResetScenePlan();
-         // 24 asks slot 0 only; 25+ needs the slot and the render target of every bind, because
-         // the matrix jitter only writes the passes that reach the screen (mode 44).
-         if (g_matjit_mode == 24)
-            LearnExactCbBindingNocache(native_device_context);
-         else
-            LearnExactCbBindingSlots(native_device_context);
+         const bool need_scene_binds = (g_matjit_mode != 38) || (g_sticky_enable != 2) ||
+            (StickyTableLive() == nullptr) || (g_shit_scanning != 0) ||
+            (g_sticky_identify != 0) || (g_sweep_sole != 0) ||
+            (g_force_sweep_map != 0) || (g_ref_only_rt && g_p42_big_n == 0);
+         if (need_scene_binds)
+         {
+            const LONG draw_index = InterlockedIncrement(&g_patch_draw_index) - 1;
+            if (draw_index == 0)
+               ResetScenePlan();
+            // 24 asks slot 0 only; 25+ needs the slot and the render target of every bind, because
+            // the matrix jitter only writes the passes that reach the screen (mode 44).
+            if (g_matjit_mode == 24)
+               LearnExactCbBindingNocache(native_device_context);
+            else
+               LearnExactCbBindingSlots(native_device_context);
+         }
+         else if (g_matjit_mode == 38 && g_sticky_enable == 2)
+         {
+            StickyTable* lt = StickyTableLive();
+            if (lt != nullptr && lt->handle_count > 0 &&
+                InterlockedCompareExchange(&g_pass_frame_id, 0, 0) <=
+                  InterlockedCompareExchange(&g_ovf_watch_until, 0, 0))
+               WatchOverflowCbBindings(native_device_context, lt);
+         }
       }
 #endif
 
@@ -8132,22 +10359,29 @@ public:
             g_matjit_mode == 35 || g_matjit_mode == 36 || g_matjit_mode == 37 ||
             g_matjit_mode == 38 || g_matjit_mode == 40)
          {
-            if (frame_draw_index == 0)
+            const bool need_scene_binds = (g_matjit_mode != 38) || (g_sticky_enable != 2) ||
+               (StickyTableLive() == nullptr) || (g_shit_scanning != 0) ||
+               (g_sticky_identify != 0) || (g_sweep_sole != 0) ||
+               (g_force_sweep_map != 0) || (g_ref_only_rt && g_p42_big_n == 0);
+            if (need_scene_binds)
             {
-               // A big change in draw count means the scene changed and the memoised verdicts
-               // may belong to a different set of blocks.
-               ResetScenePlan();
+               if (frame_draw_index == 0)
+               {
+                  // A big change in draw count means the scene changed and the memoised verdicts
+                  // may belong to a different set of blocks.
+                  ResetScenePlan();
+               }
+               g_diag_phase.stage = 1;
+               g_diag_phase.frame = g_pass_frame_id;
+               g_diag_phase.draw = frame_draw_index;
+               // 25-30 ask every vertex slot and remember the pass, 24 asks slot 0 only.
+               if (g_matjit_mode >= 25)
+                  LearnExactCbBindingSlots(native_device_context);
+               else
+                  LearnExactCbBindingNocache(native_device_context);
+               g_diag_phase.stage = 0;
+               g_scene_plan_draws = frame_draw_index + 1;
             }
-            g_diag_phase.stage = 1;
-            g_diag_phase.frame = g_pass_frame_id;
-            g_diag_phase.draw = frame_draw_index;
-            // 25-30 ask every vertex slot and remember the pass, 24 asks slot 0 only.
-            if (g_matjit_mode >= 25)
-               LearnExactCbBindingSlots(native_device_context);
-            else
-               LearnExactCbBindingNocache(native_device_context);
-            g_diag_phase.stage = 0;
-            g_scene_plan_draws = frame_draw_index + 1;
          }
          g_cur_draw_index = frame_draw_index;
 
@@ -8428,8 +10662,15 @@ public:
       // Once the sticky path has identified a block it supplies the reference itself, so the
       // readback can stop - that is the whole point of the jitsticky.txt experiment: same
       // coverage as the readback path, without paying 4-7 ms per frame for it.
-      const bool sticky_supplies_ref = (g_sticky_enable != 0 && g_sticky_n > 0);
-      if ((g_cam_readback || g_cam_readback_forced != 0 ||
+      const bool sticky_supplies_ref = (g_sticky_enable == 1 && g_sticky_n > 0) ||
+         (g_sticky_enable == 2 && g_matjit_mode == 38 && StickyTableLive() != nullptr);
+      // 98: double guard - if HandleRefreshRef already latched this frame's VP(frame), skip the
+      // 1-frame-lag TAA GPU readback so it does not overwrite the fresh reference matrix.
+      const bool ref_latched_this_frame = sticky_supplies_ref && g_rescan_store == 0 &&
+         !g_cam_readback &&
+         InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0) == g_pass_frame_id;
+      if (!ref_latched_this_frame &&
+          (g_cam_readback || g_cam_readback_forced != 0 ||
            ((g_jitter_via_matrix && g_inject_jitter) && !sticky_supplies_ref)) &&
           diag_has_ps && original_shader_hashes.Contains(taa_ps_hash, reshade::api::shader_stage::pixel))
       {
@@ -8451,8 +10692,37 @@ public:
                memcpy(g_taa_cb, cam_data.data(), sizeof(float) * (size_t)n);
                // 65: the readback overwrites window 60 too, so publish it before the length that
                // makes the patch paths use it.
+               // 89: unjitter a local copy so TAA readback and StickyTableRefreshRef produce
+               // bit-consistent unjittered refs.
+               // 92: cb0[23..26] (float 92..107) holds current-frame wCameraViewProj stored
+               // transposed (M*v); prefer it over float 60 (TemporalAAPrevViewProj) when valid
+               // so TAA readback lag drops from 2 frames to 1 frame.
                if (n >= kRefWindow + 16)
-                  PublishJitRef(g_taa_cb + kRefWindow);
+               {
+                  float pub[16];
+                  bool got_cur_vp = false;
+                  if (n >= 108)
+                  {
+                     float cur_vp[16];
+                     for (int r = 0; r < 4; ++r)
+                        for (int c = 0; c < 4; ++c)
+                           cur_vp[r * 4 + c] = g_taa_cb[92 + c * 4 + r];
+                     if (IsValidViewProj(cur_vp))
+                     {
+                        memcpy(pub, cur_vp, sizeof(pub));
+                        got_cur_vp = true;
+                     }
+                  }
+                  if (!got_cur_vp)
+                     memcpy(pub, g_taa_cb + kRefWindow, sizeof(pub));
+                  if (IsValidViewProj(pub))
+                  {
+                     UnjitterViewProj(pub);
+                     memcpy(g_taa_cb + kRefWindow, pub, sizeof(pub));
+                     RecordJitHist(pub);
+                  }
+                  PublishJitRef(pub);
+               }
                InterlockedExchange(&g_taa_cb_len, n);
             }
          }
@@ -8465,8 +10735,47 @@ public:
       {
          // Runs the engine's draw with the replacement shader (colour + MVs + depth) and
          // mirrors the two auxiliary targets before the render target pool recycles them.
-         if (CaptureUpscaleInputs(native_device, native_device_context, game_device_data, original_draw_dispatch_func))
+         if (CaptureUpscaleInputs(native_device, native_device_context, game_device_data, cmd_list_data, device_data, updated_cbuffers, original_draw_dispatch_func))
             return DrawOrDispatchOverrideType::Replaced;
+      }
+
+      // Skip the 0x7E26891A hard-threshold 4-neighbour filter while SR is active and the scene
+      // is captured: copies s0 onto rt0 when the two textures match in size and format,
+      // otherwise the original draw runs untouched.
+      static const uint32_t post_taa_firefly_ps_hash = 0x7E26891Au;
+      if (g_enable_sr && device_data.sr_type != SR::Type::None && game_device_data.upscale.captured &&
+          diag_has_ps && original_shader_hashes.Contains(post_taa_firefly_ps_hash, reshade::api::shader_stage::pixel))
+      {
+         ID3D11ShaderResourceView* raw_post_taa_src = nullptr;
+         native_device_context->PSGetShaderResources(0, 1, &raw_post_taa_src);
+         com_ptr<ID3D11ShaderResourceView> post_taa_src_srv = AdoptComPtr(raw_post_taa_src);
+         com_ptr<ID3D11RenderTargetView> post_taa_rtv;
+         native_device_context->OMGetRenderTargets(1, &post_taa_rtv, nullptr);
+         if (post_taa_src_srv.get() != nullptr && post_taa_rtv.get() != nullptr)
+         {
+            com_ptr<ID3D11Resource> post_taa_src_res;
+            com_ptr<ID3D11Resource> post_taa_rt_res;
+            post_taa_src_srv->GetResource(&post_taa_src_res);
+            post_taa_rtv->GetResource(&post_taa_rt_res);
+            com_ptr<ID3D11Texture2D> s0_tex;
+            com_ptr<ID3D11Texture2D> rt0_tex;
+            if (post_taa_src_res.get() != nullptr && post_taa_rt_res.get() != nullptr &&
+                SUCCEEDED(post_taa_src_res->QueryInterface(&s0_tex)) &&
+                SUCCEEDED(post_taa_rt_res->QueryInterface(&rt0_tex)))
+            {
+               D3D11_TEXTURE2D_DESC s0_desc = {};
+               D3D11_TEXTURE2D_DESC rt0_desc = {};
+               s0_tex->GetDesc(&s0_desc);
+               rt0_tex->GetDesc(&rt0_desc);
+               if (s0_desc.Width == rt0_desc.Width &&
+                   s0_desc.Height == rt0_desc.Height &&
+                   s0_desc.Format == rt0_desc.Format)
+               {
+                  native_device_context->CopyResource(rt0_tex.get(), s0_tex.get());
+                  return DrawOrDispatchOverrideType::Replaced;
+               }
+            }
+         }
       }
 
       // The engine's own "graph size -> swapchain size" blit, hijacked to run DLSS instead.
@@ -8861,13 +11170,11 @@ public:
          InterlockedExchange(&g_gate_skipped, 0);
    }
 
-   static void StickyTick(void)
+   // 94: Lightweight per-frame camera motion gate + 256-frame VP history update. Called in
+   // OnPresent BEFORE computing next_frame jitter and BEFORE publishing ++g_pass_frame_id,
+   // so motion_allows_jitter sees the ending frame's motion without waiting on StickyTick I/O.
+   static void StickyUpdateMotionGate(LONG frame)
    {
-      const LONG frame = g_pass_frame_id;
-
-      // Motion gate, fed by the reference matrix itself: whatever filled g_taa_cb window 60 this
-      // frame (the readback, or the identified sticky block) is the engine's unjittered view
-      // projection, so "did it change since last frame" is the camera's own motion.
       if (g_taa_cb_len >= kRefWindow + 16)
       {
          float cur[16];
@@ -8880,7 +11187,7 @@ public:
                const float a = g_jit_prev_ref[i];
                const float b = cur[i];
                const float scale = (fabsf(a) > 1.0f) ? fabsf(a) : 1.0f;
-               if (fabsf(a - b) > 1e-6f * scale)
+               if (fabsf(a - b) > 1e-5f * scale)
                {
                   moved = true;
                   break;
@@ -8889,11 +11196,84 @@ public:
          }
          memcpy(g_jit_prev_ref, cur, 64);
          InterlockedExchange(&g_jit_prev_valid, 1);
+         if (IsValidViewProj(cur))
+            RecordJitHist(cur);
          InterlockedIncrement(&g_sticky_samples);
          if (moved)
          {
             InterlockedIncrement(&g_sticky_moved_events);
             InterlockedExchange(&g_cam_moved_frame, frame);
+         }
+      }
+   }
+
+   static void StickyTick(LONG ending_ref_frame)
+   {
+      const LONG frame = g_pass_frame_id;
+      const LONG ending_frame = frame - 1;
+
+      // 93: Instant g_p42_big promotion. As soon as one 3D frame produces >= 100 p40 VP hits on
+      // any RT, immediately promote every heavy RT (cnt >= max(30, max_cnt / 4)) instead of waiting
+      // for 2000 hits + 60-frame LogP40Probe boundary (which caused 13s+ startup identify failure).
+      if (g_ref_only_rt && g_p42_big_n == 0 && g_p40_hit_rt_n > 0)
+      {
+         uint64_t loc_rt[8] = {};
+         LONG loc_cnt[8] = {};
+         uint8_t loc_dsv[8] = {};
+         int rn = 0;
+         while (InterlockedCompareExchange(&g_p40_rt_lock, 1, 0) != 0)
+            YieldProcessor();
+         rn = (g_p40_hit_rt_n <= 8) ? g_p40_hit_rt_n : 8;
+         for (int r = 0; r < rn; ++r)
+         {
+            loc_rt[r] = g_p40_hit_rt[r];
+            loc_cnt[r] = g_p40_hit_rt_cnt[r];
+            loc_dsv[r] = g_p40_hit_rt_dsv[r];
+         }
+         MemoryBarrier();
+         InterlockedExchange(&g_p40_rt_lock, 0);
+
+         LONG max_cnt = 0;
+         for (int r = 0; r < rn; ++r)
+            if (loc_cnt[r] > max_cnt)
+               max_cnt = loc_cnt[r];
+         if (max_cnt >= 100)
+         {
+            // Build 110: wait 4 frames so both Frame A & B ping-pong depth-bound passes are seen.
+            if (++g_p40_warm_frames >= 4)
+            {
+               const LONG min_cnt = ((max_cnt / 4) > 30) ? (max_cnt / 4) : 30;
+               int nb = 0;
+               // Pass 1: heavy RTs FIRST (keep primary Z-prepass / main opaque at slots [0..1])
+               for (int r = 0; r < rn && nb < 8; ++r)
+                  if (loc_cnt[r] >= min_cnt)
+                     g_p42_big[nb++] = loc_rt[r];
+               const int n_heavy = nb;
+               // Pass 2: secondary depth-bound 3D RTs (transparent/glass/billboard/sky)
+               for (int r = 0; r < rn && nb < 8; ++r)
+                  if (loc_cnt[r] < min_cnt && loc_dsv[r] != 0)
+                     g_p42_big[nb++] = loc_rt[r];
+               if (nb > 0)
+               {
+                  g_p42_big_n = nb;
+                  g_p40_warm_frames = 0;
+                  // 98: release the 600-frame identify cooldown right away so the next frame opens
+                  // sticky identify start instead of idling in sweep mode for ~12 s.
+                  if (g_sticky_enable == 2 && StickyTableLive() == nullptr && g_sticky_identify == 0)
+                     InterlockedExchange(&g_sticky_attempt_frame, frame - 600);
+                  if (g_p42_sel_n == 0)
+                  {
+                     g_p42_rt = g_p42_big[0];
+                     g_p42_sel[0] = g_p42_big[0];
+                     g_p42_sel_n = 1;
+                  }
+                  StickyLog("[Luma] SR: p42 instant-promoted big=%d heavy=%d max_cnt=%ld min_cnt=%ld rt0=%llX rt1=%llX f=%ld",
+                     nb, n_heavy, (long)max_cnt, (long)min_cnt,
+                     (unsigned long long)g_p42_big[0],
+                     (unsigned long long)((nb > 1) ? g_p42_big[1] : 0ull),
+                     (long)frame);
+               }
+            }
          }
       }
 
@@ -8927,27 +11307,47 @@ public:
          // the delivery itself, where the bytes can be compared.
          {
             StickyTable* tp = StickyTableLive();
-            const LONG tn = tp->n;
-            LONG stale = 0;
-            LONG gone = 0;
-            LONG i = 0;
-            while (i < tn)
+            if (tp->handle_count > 0)
             {
-               LONG j = i + 1;
-               while (j < tn && tp->e[j].handle == tp->e[i].handle)
-                  ++j;
-               LONG cov = 0;
-               for (LONG k = i; k < j; ++k)
-                  if (g_shit_seen[k >> 5] & (LONG)(1u << (k & 31)))
-                     ++cov;
-               if (cov == 0)
-                  gone += j - i;
-               else
-                  stale += (j - i) - cov;
-               i = j;
+               const LONG64 seen_mask = InterlockedExchange64(&g_shit_hdl_seen, 0);
+               const LONG64 prev_mask = InterlockedExchange64(&g_shit_hdl_seen_prev, seen_mask);
+               const LONG64 combined = seen_mask | prev_mask;
+               LONG h_gone = 0;
+               for (LONG hi = 0; hi < tp->handle_count; ++hi)
+                  if (!(combined & (LONG64)(1ULL << hi)))
+                     ++h_gone;
+               InterlockedExchange(&g_shit_stale, 0);
+               InterlockedExchange(&g_shit_handle_gone, h_gone);
+               // 94: count refunc once per frame (instead of per unmap) when a live handle frame
+               // ended without confirming g_sticky_ref_frame == ending_frame.
+               if (seen_mask != 0 && !JitterForcedOff() &&
+                   ending_ref_frame != ending_frame)
+                  InterlockedIncrement(&g_shit_ref_unconfirmed);
             }
-            InterlockedExchange(&g_shit_stale, stale);
-            InterlockedExchange(&g_shit_handle_gone, gone);
+            else
+            {
+               const LONG tn = tp->n;
+               LONG stale = 0;
+               LONG gone = 0;
+               LONG i = 0;
+               while (i < tn)
+               {
+                  LONG j = i + 1;
+                  while (j < tn && tp->e[j].handle == tp->e[i].handle)
+                     ++j;
+                  LONG cov = 0;
+                  for (LONG k = i; k < j; ++k)
+                     if ((g_shit_seen[k >> 5] | g_shit_seen_prev[k >> 5]) & (LONG)(1u << (k & 31)))
+                        ++cov;
+                  if (cov == 0)
+                     gone += j - i;
+                  else
+                     stale += (j - i) - cov;
+                  i = j;
+               }
+               InterlockedExchange(&g_shit_stale, stale);
+               InterlockedExchange(&g_shit_handle_gone, gone);
+            }
             // 70: g_shit_seen is cleared after the per frame line below, which reports it per rt bucket.
         }
          // 56: tablediag. The one line a screenshot can be paired with: what the frame that just
@@ -8962,6 +11362,46 @@ public:
             // and fwavg the window average, both in percent of the covers that got a store. A frame
             // at half the average is the "half a copy set" state.
             const LONG fwr = (LONG)InterlockedExchange(&g_shit_frame_wr, 0);
+            LONG hdl_wrt[4] = {};
+            for (int r = 0; r < 4; ++r)
+               hdl_wrt[r] = InterlockedExchange(&g_shit_hdl_rt_wr[r], 0);
+            const LONG hdl_wr_sum = hdl_wrt[0] + hdl_wrt[1] + hdl_wrt[2] + hdl_wrt[3];
+            // 101: fallback overflow CB pool discovery trigger on per-pass write count skew.
+            {
+               const LONG w0 = hdl_wrt[0];
+               const LONG w1 = hdl_wrt[1];
+               const LONG wdiff = (w0 > w1) ? (w0 - w1) : (w1 - w0);
+               const bool ovf_skew = ((w0 > 0 && w1 > 0 && wdiff >= 8) ||
+                  (w0 > 32 && w1 == 0) || (w1 > 32 && w0 == 0));
+               // 102: skip the 6-frame warm-up after a table publish and rate-limit fallback probes.
+               // 105: wdiff >= 30 retries every 12 frames (normal wdiff >= 8 stays at 30).
+            // 105 v3: distinguish skew direction. w0 > w1 (rt=1 genuinely missing draws -> 4 MB
+            // rt=1 overflow) keeps 12/30; w1 > w0 (commercial street rt=1 legitimately has
+            // ~108 more transparent/glass/decal draws) backs off to 120 frames so steady state
+            // does not waste ~0.7 ms/frame in WatchOverflowCbBindings.
+            // 105 final: symmetric adaptive policy independent of rt0/rt1 start order.
+            // Zero/absent writes on either RT or a huge skew (>=300) falls back at 12 frames;
+            // both RTs writing normally with >=12 handles backs off to 120 frames either way.
+            const LONG pub_frame = InterlockedCompareExchange(&g_shit_pub_frame, 0, 0);
+            StickyTable* live_ovf = StickyTableLive();
+            const LONG hcnt_ovf = live_ovf ? live_ovf->handle_count : 0;
+            const LONG ovf_cooldown = (w0 == 0 || w1 == 0 || wdiff >= 300) ? 12
+               : ((hcnt_ovf >= 12) ? 120 : 30);
+               if (ovf_skew && StickyTableLive() != nullptr && frame > pub_frame + 6 &&
+                   frame > InterlockedCompareExchange(&g_ovf_last_trigger, 0, 0) + ovf_cooldown)
+               {
+                  const LONG want_until = frame + 6;
+                  LONG cur_u = InterlockedCompareExchange(&g_ovf_watch_until, 0, 0);
+                  while (cur_u < want_until)
+                  {
+                     const LONG prev_u = InterlockedCompareExchange(&g_ovf_watch_until, want_until, cur_u);
+                     if (prev_u == cur_u)
+                        break;
+                     cur_u = prev_u;
+                  }
+                  InterlockedExchange(&g_ovf_last_trigger, frame);
+               }
+            }
             static LONG s_fw_min = 100;
             static LONG s_fw_sum = 0;
             static LONG s_fw_cov = 0;
@@ -8983,31 +11423,41 @@ public:
                LONG wrt[4] = {0, 0, 0, 0};
                uint32_t fsum = 0;
                uint32_t fxor = 0;
-               LONG i = 0;
-               while (i < tn)
+               if (td->handle_count > 0)
                {
-                  LONG j = i + 1;
-                  while (j < tn && td->e[j].handle == td->e[i].handle)
-                     ++j;
-                  int bucket = 3;
-                  for (int r = 0; r < 3; ++r)
-                     if (g_shit_rt_cnt[r] != 0 && td->e[i].rt0 == g_shit_rt[r])
-                        bucket = r;
-                  LONG run_w = 0;
-                  for (LONG k = i; k < j; ++k)
+                  tw = hdl_wr_sum;
+                  th = td->handle_count;
+                  for (int r = 0; r < 4; ++r)
+                     wrt[r] = hdl_wrt[r];
+               }
+               else
+               {
+                  LONG i = 0;
+                  while (i < tn)
                   {
-                     fsum += (uint32_t)(td->e[k].offset >> 4);
-                     fxor ^= (uint32_t)(td->e[k].offset ^ td->e[k].rt0);
-                     if (k < kStickyTableMax && (g_shit_wrote[k >> 5] & (LONG)(1u << (k & 31))))
-                        ++run_w;
+                     LONG j = i + 1;
+                     while (j < tn && td->e[j].handle == td->e[i].handle)
+                        ++j;
+                     int bucket = 3;
+                     for (int r = 0; r < 3; ++r)
+                        if (g_shit_rt_cnt[r] != 0 && td->e[i].rt0 == g_shit_rt[r])
+                           bucket = r;
+                     LONG run_w = 0;
+                     for (LONG k = i; k < j; ++k)
+                     {
+                        fsum += (uint32_t)(td->e[k].offset >> 4);
+                        fxor ^= (uint32_t)(td->e[k].offset ^ td->e[k].rt0);
+                        if (k < kStickyTableMax && (g_shit_wrote[k >> 5] & (LONG)(1u << (k & 31))))
+                           ++run_w;
+                     }
+                     if (run_w > 0)
+                     {
+                        ++th;
+                        wrt[bucket] += run_w;
+                        tw += run_w;
+                     }
+                     i = j;
                   }
-                  if (run_w > 0)
-                  {
-                     ++th;
-                     wrt[bucket] += run_w;
-                     tw += run_w;
-                  }
-                  i = j;
                }
                SYSTEMTIME st;
                GetLocalTime(&st);
@@ -9048,20 +11498,28 @@ public:
             if (g_tablediag == 2)
             {
                StickyTable* tf = StickyTableLive();
+               const bool tf_hdl = (tf != nullptr && tf->handle_count > 0);
                LONG wp = 0;
-               for (int s = 0; s < kShitSeenWords; ++s)
+               if (tf_hdl)
                {
-                  LONG v = g_shit_wrote[s];
-                  while (v != 0)
+                  wp = hdl_wr_sum;
+               }
+               else
+               {
+                  for (int s = 0; s < kShitSeenWords; ++s)
                   {
-                     v &= v - 1;
-                     ++wp;
+                     LONG v = g_shit_wrote[s];
+                     while (v != 0)
+                     {
+                        v &= v - 1;
+                        ++wp;
+                     }
                   }
                }
                float cur[16];
                float pdx = 0.0f, pdy = 0.0f;
                SnapshotJitRef(cur);
-               ComputeMatJitDelta(&pdx, &pdy);
+               ComputeFrameMatJitDelta(ending_frame, &pdx, &pdy);
                SYSTEMTIME st;
                GetLocalTime(&st);
                // writes per pass rank, the same bucketing the 30 frame line uses. 70: also the
@@ -9081,8 +11539,13 @@ public:
                      ++ent[bucket];
                      if (g_shit_seen[k >> 5] & (LONG)(1u << (k & 31)))
                         ++sn[bucket];
-                     if (g_shit_wrote[k >> 5] & (LONG)(1u << (k & 31)))
+                     if (!tf_hdl && (g_shit_wrote[k >> 5] & (LONG)(1u << (k & 31))))
                         ++wrt[bucket];
+                  }
+                  if (tf_hdl)
+                  {
+                     for (int r = 0; r < 4; ++r)
+                        wrt[r] = hdl_wrt[r];
                   }
                }
                // 71: per entry bitmap of the frame that just ended (bit k = table entry k written),
@@ -9107,7 +11570,7 @@ public:
                   fs_hex[k] = kDiagCls[g_shit_first_cls[k] & 3];
                fs_hex[(fn < kStickyTableMax) ? fn : kStickyTableMax] = '\0';
                char pf_line[12288 + 128];
-               sprintf_s(pf_line, "[Luma] SR: tdf f=%ld %02d:%02d:%02d.%03d w=%ld e=%ld cov=%ld miss=%ld wr=%ld id=%d sc=%d lage=%ld lcov=%ld rsf=%ld ad=%ld rj=%ld jp=%ld sw=%ld sf=%ld mnear=%ld wrts=%ld,%ld,%ld,o%ld sn=%ld,%ld,%ld,%ld en=%ld,%ld,%ld,%ld px=%.3f,%.3f rf=%.5f,%.5f bm=%s tg=%ld sm=%s om=%s pre=%ld fs=%s gs=%ld ok=%ld",
+               sprintf_s(pf_line, "[Luma] SR: tdf f=%ld %02d:%02d:%02d.%03d w=%ld e=%ld cov=%ld miss=%ld wr=%ld id=%d sc=%d lage=%ld lcov=%ld rsf=%ld ad=%ld rj=%ld jp=%ld sw=%ld sf=%ld mnear=%ld wrts=%ld,%ld,%ld,o%ld sn=%ld,%ld,%ld,%ld en=%ld,%ld,%ld,%ld px=%.3f,%.3f rf=%.5f,%.5f bm=%s tg=%ld sm=%s om=%s pre=%ld fs=%s gs=%ld ok=%ld handles=%ld",
                   (long)frame, (int)st.wHour, (int)st.wMinute, (int)st.wSecond, (int)st.wMilliseconds,
                   (long)wp, (long)(tf ? tf->n : 0), (long)fc, (long)fm, (long)fwr,
                   (int)g_sticky_identify, (int)g_shit_scanning,
@@ -9123,7 +11586,8 @@ public:
                   pdx, pdy, cur[1], cur[3], bm_hex, (long)g_shit_pub_frame,
                   sm_hex, om_hex, (long)InterlockedExchange(&g_shit_pre_cov, 0), fs_hex,
                   (long)InterlockedExchange(&g_gate_skipped, 0),   // 73: covers the gate refused
-                  (long)((g_tab_gate == 0) ? -1 : InterlockedCompareExchange(&g_gate_ok_cnt, 0, 0)));
+                  (long)((g_tab_gate == 0) ? -1 : InterlockedCompareExchange(&g_gate_ok_cnt, 0, 0)),
+                  (long)(tf ? tf->handle_count : 0));
                reshade::log::message(reshade::log::level::info, pf_line);
                for (int k = 0; k < kStickyTableMax; ++k)
                   g_shit_first_cls[k] = 0;   // before the bits, so "first bit set" always has a class
@@ -9134,13 +11598,37 @@ public:
                   InterlockedExchange(&g_shit_first[s], 0);
                }
             }
+            // 105: record the ending frame's real VP from g_taa_cb into both history rings.
+            {
+               float cur_vp[16];
+               bool have_vp = false;
+               if (g_taa_cb_len >= kRefWindow + 16)
+               {
+                  memcpy(cur_vp, &g_taa_cb[kRefWindow], sizeof(cur_vp));
+                  have_vp = IsValidViewProj(cur_vp);
+               }
+               const LONG w0 = hdl_wrt[0];
+               const LONG w1 = hdl_wrt[1];
+               const LONG wdiff = (w0 > w1) ? (w0 - w1) : (w1 - w0);
+               const bool ref_unconfirmed = (ending_ref_frame != ending_frame);
+               const bool abnormal = (hdl_wr_sum == 0) || (wdiff >= 30) || ref_unconfirmed;
+               if (have_vp)
+               {
+                  PushJitHist(cur_vp);
+                  if (abnormal)
+                     PushBadVpHist(cur_vp);
+               }
+            }
             StickyGateTick();   // 73: tabgate, after the per frame line so gs=/ok= describe that frame
             for (int s = 0; s < kShitSeenWords; ++s)
             {
                InterlockedExchange(&g_shit_wrote[s], 0);
-               InterlockedExchange(&g_shit_seen[s], 0);   // 70: cleared here, after the per frame line
+               const LONG prev_seen = InterlockedExchange(&g_shit_seen[s], 0);   // 70: cleared here, after the per frame line
+               InterlockedExchange(&g_shit_seen_prev[s], prev_seen);
             }
          }
+         StickyTable* tp_chk = StickyTableLive();
+         const bool handle_mode = (tp_chk != nullptr && tp_chk->handle_count > 0);
          LONG reason = 0;
          if (frame - g_shit_last_cov_frame > kStickyDeadFrames)
             reason = 1;
@@ -9157,15 +11645,17 @@ public:
          {
             const LONG cov = (LONG)InterlockedExchange(&g_shit_win_cov, 0);
             const LONG miss = (LONG)InterlockedExchange(&g_shit_win_miss, 0);
-            if (reason == 0 && cov > 500 && (long long)miss * 100 > (long long)cov * kStickyMissPct)
+            // 93: in handle-level mode, handles no longer rely on fixed offsets so never trigger
+            // false offset-miss rebuild reason=4.
+            if (!handle_mode && reason == 0 && cov > 500 && (long long)miss * 100 > (long long)cov * kStickyMissPct)
                reason = 4;
             // 52: one line per window whatever the trigger decides, so the split is on record even
             // while the picture is still bad and the rebuild never fires.
-            StickyLog("[Luma] SR: sticky table window cov=%ld miss=%ld(%ld%%) stale=%ld gone=%ld refunc=%ld n=%ld f=%ld",
+            StickyLog("[Luma] SR: sticky table window cov=%ld miss=%ld(%ld%%) stale=%ld gone=%ld refunc=%ld n=%ld handles=%ld f=%ld",
                (long)cov, (long)miss, (long)((cov > 0) ? (miss * 100 / cov) : 0),
                (long)g_shit_stale, (long)g_shit_handle_gone,
                (long)InterlockedExchange(&g_shit_ref_unconfirmed, 0),
-               (long)StickyTableLive()->n, (long)frame);
+               (long)tp_chk->n, (long)tp_chk->handle_count, (long)frame);
          }
          if (reason != 0 && g_shit_scanning == 0 && frame >= g_shit_scan_cooldown)
          {
@@ -9176,8 +11666,12 @@ public:
             // new addresses and only a successful commit swaps the pointer; taking it down is what
             // handed the picture to the sweep for 39% of the 56 run (26 windows, 161 s, the longest
             // 116 s at 16 fps).
-            InterlockedExchange(&g_shit_scanning, 1);
+            while (InterlockedCompareExchange(&g_shit_scan_lock, 1, 0) != 0)
+               YieldProcessor();
             InterlockedExchange(&g_shit_scan.n, 0);
+            MemoryBarrier();
+            InterlockedExchange(&g_shit_scan_lock, 0);
+            InterlockedExchange(&g_shit_scanning, 1);
             InterlockedExchange(&g_sticky_attempt_frame, frame - 700);
             InterlockedExchange(&g_sticky_staged, 0);
             InterlockedExchange(&g_sticky_ident_frames, 0);
@@ -9250,10 +11744,51 @@ public:
          // deadline. The scan is the expensive sweep, so it is kept as short as the record allows.
          if (g_sticky_enable == 2)
          {
-            const LONG have = (g_shit_scan.n > kStickyTableMax) ? kStickyTableMax : g_shit_scan.n;
+            LONG have = 0;
+            LONG have_handles = 0;
+            while (InterlockedCompareExchange(&g_shit_scan_lock, 1, 0) != 0)
+               YieldProcessor();
+            have = (g_shit_scan.n > kStickyTableMax) ? kStickyTableMax : g_shit_scan.n;
+            {
+               uint64_t seen[32];
+               for (LONG ii = 0; ii < have; ++ii)
+               {
+                  const uint64_t h = g_shit_scan.e[ii].handle;
+                  bool dup = false;
+                  for (LONG s = 0; s < have_handles; ++s)
+                     if (seen[s] == h)
+                     {
+                        dup = true;
+                        break;
+                     }
+                  if (!dup && have_handles < 32)
+                     seen[have_handles++] = h;
+               }
+            }
+            MemoryBarrier();
+            InterlockedExchange(&g_shit_scan_lock, 0);
+            const LONG cur_binds = (LONG)g_scene_bind_count;
+            if (cur_binds > g_ident_peak_binds)
+               InterlockedExchange(&g_ident_peak_binds, cur_binds);
+            const bool scan_truncated = (g_scan_trunc_frame == frame || g_scan_trunc_frame == frame - 1);
             if (have > 0)
                InterlockedIncrement(&g_sticky_ident_frames);
-            const bool enough = (have >= 8 && g_sticky_ident_frames >= kStickyScanFrames);
+            const bool enough_clean = (have >= 8 && g_sticky_ident_frames >= kStickyScanFrames && !scan_truncated);
+            const bool enough_trunc = (have >= 200 && have_handles >= 8 && g_sticky_ident_frames >= kStickyScanFrames) ||
+                                      (have >= 8 && g_sticky_ident_frames >= kStickyScanFrames * 3);
+            const bool enough = enough_clean || enough_trunc;
+            // 86: the per frame scan budget stops the sweep part way through the pool, so a
+            // window that ran out of budget gets more frames instead of being judged on a
+            // fraction of the pool. Two extensions, then the window closes and the retry
+            // gate at the bottom of this function takes over as before.
+            if (!enough && frame >= g_sticky_deadline && have < 8 && g_scan_budget_stop != 0 &&
+               g_deadline_extended < 2)
+            {
+               InterlockedIncrement(&g_deadline_extended);
+               InterlockedExchange(&g_sticky_deadline, frame + 240);
+               StickyLog("[Luma] SR: identify deadline extended to %ld (scan budget)",
+                  (long)(frame + 240));
+            }
             if (!enough && frame < g_sticky_deadline)
                return;
             // 57: whether this window replaced a table that is still published (a rescan) or was
@@ -9263,8 +11798,11 @@ public:
             const LONG committed = StickyTableCommit(frame);
             if (committed > 0)
             {
-               StickyLog("[Luma] SR: sticky table committed n=%ld scan=%ld f=%ld", 
-                  (long)committed, (long)have, (long)frame);
+               InterlockedExchange(&g_p42_rescan_reset, 0);
+               StickyTable* live_commit = StickyTableLive();
+               StickyLog("[Luma] SR: sticky table committed n=%ld scan=%ld handles=%ld binds=%ld f=%ld",
+                  (long)committed, (long)have, (long)(live_commit ? live_commit->handle_count : 0),
+                  (long)g_ident_peak_binds, (long)frame);
                // The reference this table was accepted against, for the identfail line's refdev.
                for (int i = 0; i < 16; ++i)
                   g_ident_ref_ok[i] = g_taa_cb[kRefWindow + i];
@@ -9273,24 +11811,49 @@ public:
             }
             else
             {
-               const LONG fails = had_live ? InterlockedIncrement(&g_shit_scan_fail) : 0;
-               StickyLog("[Luma] SR: sticky table FAILED scan=%ld len=%ld cam=%ld binds=%d fails=%ld live=%ld blk=%ld p42drop=%ld",
-                  (long)have, (long)g_taa_cb_len, (long)g_taa_cam_valid, g_scene_bind_count,
-                  (long)fails, (long)(had_live ? 1 : 0), (long)g_ident_probe_blocks,
-                  (long)g_ident_probe_p42drop);
-               if (g_sticky_enable == 2)
-                  StickyLogIdentFail(have, fails);
-               if (had_live && fails >= 3)
+               if (g_ref_only_rt && have == 0 && g_ident_probe_p42drop >= 16 && g_p42_big_n > 0 &&
+                   InterlockedCompareExchange(&g_p42_rescan_reset, 0, 0) < 2)
                {
-                  // 57: three windows in a row learned nothing. Stop sweeping, leave the old table
-                  // delivering and come back after kStickyRescanFrames instead of pinning the run at
-                  // the sweep's frame rate (56: 116 s at 16 fps).
-                  InterlockedExchange(&g_shit_scan_fail, 0);
-                  InterlockedExchange(&g_shit_scan_cooldown, frame + kStickyRescanFrames);
-                  InterlockedExchange(&g_sticky_attempt_frame, frame + kStickyRescanFrames);
+                  InterlockedIncrement(&g_p42_rescan_reset);
+                  StickyLog("[Luma] SR: p42 stale on ident (p42drop=%ld drop_rt=%llX big0=%llX big1=%llX), resetting p42",
+                     (long)g_ident_probe_p42drop,
+                     (unsigned long long)g_ident_probe_p42drop_rt,
+                     (unsigned long long)g_p42_big[0],
+                     (unsigned long long)((g_p42_big_n > 1) ? g_p42_big[1] : 0ull));
+                  g_p42_big_n = 0;
+                  g_p42_sel_n = 0;
+                  g_p40_hit_rt_n = 0;
+                  for (int r = 0; r < 8; ++r)
+                  {
+                     g_p40_hit_rt[r] = 0;
+                     g_p40_hit_rt_cnt[r] = 0;
+                     g_p40_hit_rt_dsv[r] = 0;
+                  }
+                  g_p40_warm_frames = 0;
+                  if (!had_live)
+                     InterlockedExchange(&g_sticky_attempt_frame, frame - 600);
                }
                else
-                  InterlockedExchange(&g_sticky_attempt_frame, frame);
+               {
+                  const LONG fails = had_live ? InterlockedIncrement(&g_shit_scan_fail) : 0;
+                  StickyLog("[Luma] SR: sticky table FAILED scan=%ld len=%ld cam=%ld binds=%d fails=%ld live=%ld blk=%ld p42drop=%ld",
+                     (long)have, (long)g_taa_cb_len, (long)g_taa_cam_valid, g_scene_bind_count,
+                     (long)fails, (long)(had_live ? 1 : 0), (long)g_ident_probe_blocks,
+                     (long)g_ident_probe_p42drop);
+                  if (g_sticky_enable == 2)
+                     StickyLogIdentFail(have, fails);
+                  if (had_live && fails >= 3)
+                  {
+                     // 57: three windows in a row learned nothing. Stop sweeping, leave the old table
+                     // delivering and come back after kStickyRescanFrames instead of pinning the run at
+                     // the sweep's frame rate (56: 116 s at 16 fps).
+                     InterlockedExchange(&g_shit_scan_fail, 0);
+                     InterlockedExchange(&g_shit_scan_cooldown, frame + kStickyRescanFrames);
+                     InterlockedExchange(&g_sticky_attempt_frame, frame + kStickyRescanFrames);
+                  }
+                  else
+                     InterlockedExchange(&g_sticky_attempt_frame, frame);
+               }
             }
             InterlockedExchange(&g_shit_scanning, 0);
             InterlockedExchange(&g_sticky_identify, 0);
@@ -9355,19 +11918,42 @@ public:
          memset(&g_sticky[i], 0, sizeof(StickyCam));
       // jitsticky=2 scans into the table, not into the four slots, and closes the window itself
       // after kStickyScanFrames record frames, so its deadline is only a fallback.
+      while (InterlockedCompareExchange(&g_shit_scan_lock, 1, 0) != 0)
+         YieldProcessor();
       InterlockedExchange(&g_shit_scan.n, 0);
+      MemoryBarrier();
+      InterlockedExchange(&g_shit_scan_lock, 0);
       IdentProbeReset();
+      InterlockedExchange(&g_deadline_extended, 0);
       const LONG deadline = frame + ((g_sticky_enable == 2) ? (LONG)kStickyScanFrames * 6 : 180);
       InterlockedExchange(&g_sticky_deadline, deadline);
       InterlockedExchange(&g_sticky_identify, 1);
-      InterlockedExchange(&g_cam_readback_forced, 1);
+      {
+         const bool live_ref_fresh = (g_sticky_enable == 2 && g_rescan_store == 0 &&
+            StickyTableLive() != nullptr && g_taa_cb_len >= kRefWindow + 16 &&
+            (frame - InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0)) <= 10);
+         InterlockedExchange(&g_cam_readback_forced, live_ref_fresh ? 0 : 1);
+      }
       StickyLog("[Luma] SR: sticky identify start (deadline %ld)", (long)deadline);
    }
 
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
+      // Re-assert the HDR10 swapchain color space/metadata before the frame is presented.
+      EnforceHdr10SwapchainState(device_data, nullptr, false);
+      // RC-M2: keep the sampler mip LOD bias in sync with the active render scale (steady state:
+      // one float compare; switching SR off or changing sr_rate.txt automatically resets/adapts).
+      {
+         const bool sr_active = (device_data.sr_type != SR::Type::None) && (s_view_scale > 0.05f) && (s_view_scale < 0.99f);
+         const float target_lod_bias = sr_active ? ComputeConservativeSrMipLodBias(s_view_scale) : 0.0f;
+         if (std::fabs(device_data.texture_mip_lod_bias_offset - target_lod_bias) > 1e-4f)
+            device_data.texture_mip_lod_bias_offset = target_lod_bias;
+      }
       // Frame boundary: the only safe place to tear down and rebuild engine resources.
       ApplyPendingViewScale();
+      // 86: rate 1.0 or no upscaler at all - the shift has no consumer, skip it this frame.
+      InterlockedExchange(&g_sr_bypass,
+         (s_view_scale >= 0.999f || device_data.sr_type == SR::Type::None) ? 1 : 0);
 #if DEVELOPMENT
       MaybeAutoApplyFromFile();
       LogPostReplay();
@@ -9609,53 +12195,148 @@ public:
       g_rebind_this_frame = 0;
       g_cur_draw_index = -1;
       g_frame_draw_index = 0;
-      ++g_pass_frame_id;
-      StickyTick();
 #endif
 #if !DEVELOPMENT
       // Frame boundary for the release delivery. The binding table is rebuilt every frame, so
       // the draw counter restarts here, and the same two toggle files the development build
       // uses are read here so a released build can be A/B tested without a rebuild.
       g_patch_draw_index = 0;
-      ++g_pass_frame_id;
-      StickyTick();
+#endif
+      // 94: Compute and atomically publish next_frame's Halton jitter into g_frame_jitter[next_frame & 15],
+      // game_device_data.jitter_px, and g_matjit_px BEFORE incrementing g_pass_frame_id and BEFORE
+      // running StickyTick() (which performs slow ReShade.log I/O). Worker threads that start
+      // recording next_frame during StickyTick() immediately read next_frame's exact jitter,
+      // eliminating the mixed jitter(N)/jitter(N+1) race.
+      const LONG ending_frame = g_pass_frame_id;
+      const LONG next_frame = ending_frame + 1;
+      StickyUpdateMotionGate(next_frame);
+
+      // Advance the jitter phase once per frame. Quantised to 1/16 px because the D3D11
+      // rasterizer snaps the viewport origin to a fixed-point sub-pixel grid, so anything
+      // finer would be silently rounded and would no longer match what we tell DLSS.
+      // g_jitter_hold pins the sequence to one index, so the geometry offset is identical on
+      // every frame and any motion left in the output is DLSS failing to compensate it.
+      if (g_jitter_hold <= 0)
+         ++game_device_data.jitter_frame;
+      const uint32_t jitter_index = (g_jitter_hold > 0) ? (uint32_t)g_jitter_hold
+                                                        : game_device_data.jitter_frame;
+      const float jx = HaltonSeq(jitter_index, 2) - 0.5f;
+      const float jy = HaltonSeq(jitter_index, 3) - 0.5f;
+      // Whatever we hand DLSS must match what was actually applied to the rasterizer,
+      // so both go to zero together.
+      //
+      // Camera motion gate: a standing camera has no history for the jitter to fight, so
+      // jittering it only makes DLSS resample a still image - which is exactly the residual
+      // shimmer 43 measured (on 2.14..2.33 vs off 1.53). The unjittered matrix is compared frame
+      // to frame while the sticky blocks are live, so "did the camera move" costs nothing.
+      // Two frames of grace, otherwise stopping would snap the jitter off between two frames
+      // drawn with different offsets, which is a visible jump.
+      bool motion_allows_jitter = true;
+      const LONG sticky_motion_mode = g_sticky_motion_mode;
+      if (sticky_motion_mode == 1)
+         motion_allows_jitter = true;
+      else if (sticky_motion_mode == 2)
+         motion_allows_jitter = false;
+      else
+      {
+         // Bootstrap: the gate is fed by the sticky blocks, and the sticky blocks can only be
+         // identified from a writer that actually shifts (dx != 0), so the identification window
+         // itself has to count as moving. Only the window, though: after a failed window
+         // (g_sticky_n still 0, identify 0) jitter must be off, otherwise DLSS is told about a
+         // sub-pixel offset the geometry never received - a ghost compensation, worse than no
+         // jitter at all.
+         const bool ident_opening = (g_sticky_enable != 0 && g_matjit_mode == 38 &&
+            g_sticky_n == 0 && (g_sticky_enable != 2 || StickyTableLive() == nullptr) &&
+            (next_frame - g_sticky_attempt_frame) > 600 &&
+            (g_sticky_enable != 2 || next_frame >= g_shit_scan_cooldown));
+         motion_allows_jitter = (g_sticky_identify != 0) || ident_opening ||
+            (next_frame - g_cam_moved_frame) <= 2;
+      }
+      const bool use_jitter = g_inject_jitter && !g_jitter_force_zero && motion_allows_jitter;
+      // g_jitter_scale multiplies the amplitude on both sides at once (the geometry patch reads
+      // the same jitter_px this hands to DLSS). A large amplitude is the cheapest way to tell
+      // "DLSS compensates the jitter" (image stays sharp and still) from "DLSS ignores it" (the
+      // whole frame visibly slides by that many pixels).
+      // 93: active frames must never emit quantized (0, 0) jitter (otherwise freshly written
+      // slots become indistinguishable from unjittered tails). Advance Halton index once if both
+      // quantized axes land on 0.
+      float qx = roundf(jx * 16.f) / 16.f * g_jitter_scale;
+      float qy = roundf(jy * 16.f) / 16.f * g_jitter_scale;
+      if (use_jitter && !JitterForcedOff() && g_jitter_hold <= 0 && qx == 0.f && qy == 0.f)
+      {
+         ++game_device_data.jitter_frame;
+         const uint32_t next_idx = game_device_data.jitter_frame;
+         const float jx2 = HaltonSeq(next_idx, 2) - 0.5f;
+         const float jy2 = HaltonSeq(next_idx, 3) - 0.5f;
+         qx = roundf(jx2 * 16.f) / 16.f * g_jitter_scale;
+         qy = roundf(jy2 * 16.f) / 16.f * g_jitter_scale;
+      }
+      const float next_jx = use_jitter ? qx : 0.f;
+      const float next_jy = use_jitter ? qy : 0.f;
+      game_device_data.jitter_px[0] = next_jx;
+      game_device_data.jitter_px[1] = next_jy;
+      game_device_data.jitter_used_this_frame = false;
+
+      // Matrix jitter: the camera patch below (matjit mode 8) gets the exact number DLSS is
+      // told, so the sample really sits where DLSS assumes it does. Set here, read during the
+      // next frame's draws, i.e. the same value the DLSS draw of that frame passes on.
+      if (g_jitter_via_matrix)
+      {
+         // The delivery mode now comes from matjit.txt like any other (it used to be forced to
+         // mode 24 here, which is why A9 jitter only ever ran the dead path); only the pixel
+         // offset is taken from the jitter, so the file cannot fight DLSS for it.
+         // With no matjit.txt the delivery falls back to 44 (every heavy pass, column shift),
+         // so turning jitter on is a single file: jitter_on.txt = 3.
+         if (g_matjit_mode == 0)
+         {
+            ApplyMatJitModeSettings(44);
+            g_matjit_mode_auto = true;
+         }
+         g_matjit_px[0] = next_jx;
+         g_matjit_px[1] = next_jy;
+         FrameJitterEntry& fj = g_frame_jitter[(uint32_t)next_frame & 15u];
+         fj.jx = next_jx;
+         fj.jy = next_jy;
+         MemoryBarrier();
+         InterlockedExchange(&fj.frame, next_frame);
+      }
+      else
+      {
+         if (g_matjit_mode_auto)
+         {
+            // The auto mode existed only to serve the jitter; leaving it on with a stale pixel
+            // offset would freeze the picture at the last shifted matrix.
+            InterlockedExchange(&g_matjit_mode, 0);
+            g_matjit_mode_auto = false;
+         }
+         FrameJitterEntry& fj = g_frame_jitter[(uint32_t)next_frame & 15u];
+         if (g_matjit_mode == 0)
+         {
+            fj.jx = next_jx;
+            fj.jy = next_jy;
+            MemoryBarrier();
+            InterlockedExchange(&fj.frame, next_frame);
+         }
+         else
+         {
+            // Manual matjit.txt mode: leave slot invalidated so ComputeFrameMatJitDelta falls
+            // back to g_matjit_px while DLSS falls back to game_device_data.jitter_px.
+            InterlockedExchange(&fj.frame, -1);
+         }
+      }
+
+      const LONG ending_ref_frame = InterlockedCompareExchange(&g_sticky_ref_frame, 0, 0);
+      InterlockedExchange(&g_frame_geom_jit_writes[(uint32_t)next_frame & 15u], 0);
+      MemoryBarrier();
+      InterlockedExchange(&g_pass_frame_id, next_frame);
+      StickyTick(ending_ref_frame);
+
+#if !DEVELOPMENT
       {
          static int s_cfg_tick = 0;
-         if ((++s_cfg_tick % 20) == 0)
+         ++s_cfg_tick;
+         if (s_cfg_tick == 1 || (s_cfg_tick % 120) == 0)
          {
-            FILE* toggle = nullptr;
-            if (SwitchOpen(&toggle, "jitter_on.txt", "r"))
-            {
-               int value = 0;
-               if (fscanf_s(toggle, "%d", &value) == 1)
-               {
-                  g_inject_jitter = (value != 0);
-                  g_jitter_force_zero = (value == 2);
-                  g_jitter_via_matrix = (value == 3);
-               }
-               fclose(toggle);
-            }
-            FILE* mat_toggle = nullptr;
-            if (SwitchOpen(&mat_toggle, "matjit.txt", "r"))
-            {
-               int mode = 0;
-               float px = 1.0f;
-               float py = 0.0f;
-               const int got = fscanf_s(mat_toggle, "%d %f %f", &mode, &px, &py);
-               // The file must not fight the jitter for the mode and the offset when the
-               // matrix is carrying it.
-               if (got >= 1 && !g_jitter_via_matrix)
-               {
-                  g_matjit_px[0] = px;
-                  g_matjit_px[1] = (got >= 3) ? py : 0.0f;
-                  // 44 is the matrix jitter's mode; the shared helper sets the flags it needs
-                  // and folds it into 38. Skipping that here is what kept a released build from
-                  // ever writing a correct shift.
-                  g_matjit_mode_auto = false;
-                  ApplyMatJitModeSettings(mode);
-               }
-               fclose(mat_toggle);
-            }
             // 66: jump threshold for the reference adoption, in percent. Read here so one boot can
             // A/B "2.0" against gate-off "100" while the camera is actually moving.
             FILE* jump_toggle = nullptr;
@@ -9666,7 +12347,7 @@ public:
                {
                   if (pct > 100.0f)
                      pct = 100.0f;
-                  InterlockedExchange(&g_jit_ref_jump_x1e4, (LONG)(pct * 10000.0f + 0.5f));
+                  InterlockedExchange(&g_jit_ref_jump_x1e4, (LONG)(pct * 100.0f + 0.5f));
                }
                fclose(jump_toggle);
             }
@@ -9677,9 +12358,11 @@ public:
          static int s_report_tick = 0;
          if ((++s_report_tick % 240) == 0)
          {
+            float rep_jx = g_matjit_px[0], rep_jy = g_matjit_px[1];
+            GetFrameJitterPx((uint32_t)ending_frame, rep_jx, rep_jy);
             char buffer[192];
             sprintf_s(buffer, "[Luma] SR: camera patch mode=%ld px=%.3f %.3f binds=%d writes=%ld patch_off=%ld",
-               (long)g_matjit_mode, g_matjit_px[0], g_matjit_px[1], g_scene_bind_count,
+               (long)g_matjit_mode, rep_jx, rep_jy, g_scene_bind_count,
                (long)g_patch_written, (long)g_patch_off);
             reshade::log::message(reshade::log::level::info, buffer);
             // 44: the one line that says whether the jitter is really running. writes is the ref38
@@ -9689,7 +12372,7 @@ public:
             // offset that was applied on the frame just rendered.
             {
                char jit_buffer[448];
-               const int jit_active = (g_matjit_px[0] != 0.0f || g_matjit_px[1] != 0.0f) ? 1 : 0;
+               const int jit_active = (rep_jx != 0.0f || rep_jy != 0.0f) ? 1 : 0;
                const LONG jit_writes = InterlockedExchange(&g_ref38_written, 0);
                // 68: who wrote. "writes" above only counts the ref38 sweep and the table; mode 35
                // has its own counters, and without them a clean run cannot be told apart from a
@@ -9727,7 +12410,7 @@ public:
             // 44: the sticky delivery has to be verifiable in a release build, which has no diag
             // log. active = the offset that was actually applied on the frame just rendered.
             char sticky_buffer[320];
-            const int sticky_active = (g_matjit_px[0] != 0.0f || g_matjit_px[1] != 0.0f) ? 1 : 0;
+            const int sticky_active = (rep_jx != 0.0f || rep_jy != 0.0f) ? 1 : 0;
             // The miss counters are per map x entry, so their absolute value is meaningless; the
             // change over one report is what says which assumption broke. Same for the gate:
             // "ms>0 && mv==0" is a gate that really closes, "ms==0" is a starved gate.
@@ -9766,8 +12449,9 @@ public:
                const LONG wd2 = InterlockedExchange(&g_shit_wd[2], 0);
                const LONG wd3 = InterlockedExchange(&g_shit_wd[3], 0);
                const LONG band = InterlockedExchange(&g_shit_band, 0);
-               sprintf_s(table_buffer, "[Luma] SR: sticky table n=%ld cov=%lld miss=%lld alrdy=%lld w=%lld pub=%ld pubstale=%ld scan=%ld fails=%ld lastcov=%ld win=%ld/%ld stale=%ld gone=%ld refunc=%ld wd=%ld,%ld,%ld,%ld band=%ld eps=%ld",
-                  (long)((live != nullptr) ? live->n : 0), (long long)g_shit_covered, (long long)g_shit_miss,
+               sprintf_s(table_buffer, "[Luma] SR: sticky table n=%ld handles=%ld cov=%lld miss=%lld alrdy=%lld w=%lld pub=%ld pubstale=%ld scan=%ld fails=%ld lastcov=%ld win=%ld/%ld stale=%ld gone=%ld refunc=%ld wd=%ld,%ld,%ld,%ld band=%ld eps=%ld",
+                  (long)((live != nullptr) ? live->n : 0), (long)((live != nullptr) ? live->handle_count : 0),
+                  (long long)g_shit_covered, (long long)g_shit_miss,
                   (long long)g_shit_already, (long long)g_shit_writes, (long)g_shit_pub_frame,
                   (long)pubstale, (long)g_shit_scanning, (long)g_shit_scan_fail,
                   (long)g_shit_last_cov_frame, (long)g_shit_win_cov, (long)g_shit_win_miss,
@@ -9782,78 +12466,6 @@ public:
       game_device_data.has_drawn_tonemap = false;
       device_data.has_drawn_main_post_processing = true;
 
-      // Advance the jitter phase once per frame. Quantised to 1/16 px because the D3D11
-      // rasterizer snaps the viewport origin to a fixed-point sub-pixel grid, so anything
-      // finer would be silently rounded and would no longer match what we tell DLSS.
-      // g_jitter_hold pins the sequence to one index, so the geometry offset is identical on
-      // every frame and any motion left in the output is DLSS failing to compensate it.
-      if (g_jitter_hold <= 0)
-         ++game_device_data.jitter_frame;
-      const uint32_t jitter_index = (g_jitter_hold > 0) ? (uint32_t)g_jitter_hold
-                                                        : game_device_data.jitter_frame;
-      const float jx = HaltonSeq(jitter_index, 2) - 0.5f;
-      const float jy = HaltonSeq(jitter_index, 3) - 0.5f;
-      // Whatever we hand DLSS must match what was actually applied to the rasterizer,
-      // so both go to zero together.
-      //
-      // Camera motion gate: a standing camera has no history for the jitter to fight, so
-      // jittering it only makes DLSS resample a still image - which is exactly the residual
-      // shimmer 43 measured (on 2.14..2.33 vs off 1.53). The unjittered matrix is compared frame
-      // to frame while the sticky blocks are live, so "did the camera move" costs nothing.
-      // Two frames of grace, otherwise stopping would snap the jitter off between two frames
-      // drawn with different offsets, which is a visible jump.
-      bool motion_allows_jitter = true;
-      const LONG sticky_motion_mode = g_sticky_motion_mode;
-      if (sticky_motion_mode == 1)
-         motion_allows_jitter = true;
-      else if (sticky_motion_mode == 2)
-         motion_allows_jitter = false;
-      else
-      {
-         // Bootstrap: the gate is fed by the sticky blocks, and the sticky blocks can only be
-         // identified from a writer that actually shifts (dx != 0), so the identification window
-         // itself has to count as moving. Only the window, though: after a failed window
-         // (g_sticky_n still 0, identify 0) jitter must be off, otherwise DLSS is told about a
-         // sub-pixel offset the geometry never received - a ghost compensation, worse than no
-         // jitter at all.
-         motion_allows_jitter = (g_sticky_identify != 0) ||
-            (g_pass_frame_id - g_cam_moved_frame) <= 2;
-      }
-      const bool use_jitter = g_inject_jitter && !g_jitter_force_zero && motion_allows_jitter;
-      // g_jitter_scale multiplies the amplitude on both sides at once (the geometry patch reads
-      // the same jitter_px this hands to DLSS). A large amplitude is the cheapest way to tell
-      // "DLSS compensates the jitter" (image stays sharp and still) from "DLSS ignores it" (the
-      // whole frame visibly slides by that many pixels).
-      game_device_data.jitter_px[0] = use_jitter ? roundf(jx * 16.f) / 16.f * g_jitter_scale : 0.f;
-      game_device_data.jitter_px[1] = use_jitter ? roundf(jy * 16.f) / 16.f * g_jitter_scale : 0.f;
-      game_device_data.jitter_used_this_frame = false;
-
-      // Matrix jitter: the camera patch below (matjit mode 8) gets the exact number DLSS is
-      // told, so the sample really sits where DLSS assumes it does. Set here, read during the
-      // next frame's draws, i.e. the same value the DLSS draw of that frame passes on.
-      if (g_jitter_via_matrix)
-      {
-         // The delivery mode now comes from matjit.txt like any other (it used to be forced to
-         // mode 24 here, which is why A9 jitter only ever ran the dead path); only the pixel
-         // offset is taken from the jitter, so the file cannot fight DLSS for it.
-         // With no matjit.txt the delivery falls back to 44 (every heavy pass, column shift),
-         // so turning jitter on is a single file: jitter_on.txt = 3.
-         if (g_matjit_mode == 0)
-         {
-            ApplyMatJitModeSettings(44);
-            g_matjit_mode_auto = true;
-         }
-         g_matjit_px[0] = game_device_data.jitter_px[0];
-         g_matjit_px[1] = game_device_data.jitter_px[1];
-      }
-      else if (g_matjit_mode_auto)
-      {
-         // The auto mode existed only to serve the jitter; leaving it on with a stale pixel
-         // offset would freeze the picture at the last shifted matrix.
-         InterlockedExchange(&g_matjit_mode, 0);
-         g_matjit_mode_auto = false;
-      }
-
       // The camera we just rendered with becomes the reprojection source next frame.
       game_device_data.cam_previous = game_device_data.cam_current;
 
@@ -9861,7 +12473,8 @@ public:
       // game (it uses DirectInput8 and filters SendInput). Lets us A/B without touching
       // the ImGui panel by hand.
       static int s_toggle_tick = 0;
-      if ((++s_toggle_tick % 20) == 0)
+      ++s_toggle_tick;
+      if (s_toggle_tick == 1 || (s_toggle_tick % 120) == 0)
       {
          FILE* toggle = nullptr;
          if (SwitchOpen(&toggle, "jitter_on.txt", "r"))
@@ -10282,6 +12895,7 @@ public:
             }
          }
       }
+
    }
 
    void LoadConfigs() override
@@ -10303,12 +12917,12 @@ public:
       {
          // Seed from the literal ScenePaperWhite in the ini, NOT from the cbuffer: at this point
          // Luma's own load has already been through the use_os_reference_white_level branch and
-         // can report 203 while the file says 365/390 (handoff 37, section 3.2). 390 is the
-         // value calibrated for this game, so it is the fallback when the key is absent too.
+         // can report 203 while the file says 365/390 (handoff 37, section 3.2). 250 is the
+         // fallback when the key is absent too (the old 390/700 values compensated the broken EOTF).
          float luma_paper_white = 0.f;
          if (!reshade::get_config_value(runtime, "Luma", "ScenePaperWhite", luma_paper_white) ||
              luma_paper_white < 1.f)
-            luma_paper_white = 390.f;
+            luma_paper_white = 250.f;
          s_hdr_paper_white = luma_paper_white;
       }
       if (!reshade::get_config_value(runtime, s_hdr_config_section, "PeakWhite", s_hdr_peak_white) ||
@@ -10382,16 +12996,32 @@ public:
       // 1.0 is an exact no-op for contrast and gamma, so the calibrated image is unchanged.
       ImGui::Separator();
       ImGui::Text("HDR picture");
-      if (ImGui::SliderFloat("Paper white (nit)", &s_hdr_paper_white, 80.f, 480.f, "%.0f"))
+      {
+         int display_mode = (int)cb_luma_global_settings.DisplayMode;
+         if (display_mode < 0 || display_mode > 1)
+            display_mode = 1;
+         if (ImGui::Combo("Display Mode", &display_mode, "SDR\0HDR\0"))
+         {
+            cb_luma_global_settings.DisplayMode = (DisplayModeType)display_mode;
+            device_data.cb_luma_global_settings_dirty = true;
+            reshade::set_config_value(runtime, "Luma", "DisplayMode", display_mode);
+            InterlockedExchange(&g_hdr10_sc_enforce_countdown, 4);
+         }
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("SDR writes gamma 2.2 into G22_NONE_P709; HDR switches the swapchain\n"
+                              "to HDR10 BT.2020 PQ (R10G10B10A2 + G2084_NONE_P2020).");
+      }
+      if (ImGui::SliderFloat("Paper white (nit)", &s_hdr_paper_white, 80.f, 600.f, "%.0f"))
          reshade::set_config_value(runtime, s_hdr_config_section, "PaperWhite", s_hdr_paper_white);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          ImGui::SetTooltip("Scene value 1.0 lands here in HDR mode. 203 is the SDR reference;\n"
-                           "390 is the value calibrated for this game. Ignored in SDR mode.");
+                           "250 is the calibrated starting point for this game. Ignored in SDR mode.");
       if (ImGui::SliderFloat("Peak white (nit)", &s_hdr_peak_white, 400.f, 4000.f, "%.0f"))
          reshade::set_config_value(runtime, s_hdr_config_section, "PeakWhite", s_hdr_peak_white);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("Recorded only: there is no highlight rolloff yet (measured peak is\n"
-                           "about 457 nit at paper white 390, far below this).");
+         ImGui::SetTooltip("HDR10 peak luminance ceiling (MaxMasteringLuminance / MaxCLL\n"
+                           "metadata) and the white point of the highlight curve: output\n"
+                           "nits are clamped to this value.");
       if (ImGui::SliderFloat("Contrast", &s_hdr_contrast, 0.5f, 2.0f, "%.3f"))
          reshade::set_config_value(runtime, s_hdr_config_section, "Contrast", s_hdr_contrast);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -10505,7 +13135,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       }
       InterlockedExchange(&g_no_swapchain_upgrade, no_swapchain_upgrade ? 1 : 0);
       swapchain_format_upgrade_type = no_swapchain_upgrade ? TextureFormatUpgradesType::None : TextureFormatUpgradesType::AllowedEnabled;
-      swapchain_upgrade_type        = no_swapchain_upgrade ? SwapchainUpgradeType::None : SwapchainUpgradeType::scRGB;
+      swapchain_upgrade_type        = no_swapchain_upgrade ? SwapchainUpgradeType::None : SwapchainUpgradeType::HDR10;
+      // The composite shader writes the final HDR10/SDR encoded image straight into the back
+      // buffer; Luma's display composition must stay off or it would encode PQ a second time.
+      force_disable_display_composition = !no_swapchain_upgrade;
       texture_format_upgrades_type = TextureFormatUpgradesType::AllowedEnabled;
       // Texture upgrades (8 bit unorm and 11 bit float etc to 16 bit float)
       texture_upgrade_formats = {
@@ -10536,7 +13169,20 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio;
 
       // Update samples to override the bias, based on the rendering resolution etc
-      enable_samplers_upgrade = false;
+      // Upgrade world ANISOTROPIC samplers to 16x AF + conservative negative MipLODBias
+      // (0.5 * log2(render/output), clamped to [-0.5, 0.0]) to restore texture crispness
+      // under 0.5x DLSS without triggering high-frequency distant-wall moire.
+      enable_samplers_upgrade = true;
+      force_upgrade_linear_samplers = false;
+      // The game bakes a -2.0 MipLODBias into 7/9 anisotropic and 2 world LINEAR samplers.
+      // mode=5 overwrites it with the clean SR conservative bias (-0.5) instead of stacking
+      // on top of it (Build 107 reached -2.5, a 5.6x overshoot), while the world 3D
+      // MIN_MAG_MIP_LINEAR samplers are upgraded to 16x AF.
+      samplers_upgrade_mode = 5;
+      force_upgrade_world_linear_samplers = true;
+      // Build 109: default the DLSS render preset to K (11). A value stored in ReShade.ini's
+      // [Luma] DLSSRenderPreset still overrides this when the user changes it in the ReShade UI.
+      dlss_render_preset = 11;
 
 #if DEVELOPMENT // If you want to track any shader names over time, you can hardcode them here by hash (they can be a useful reference in the pipeline)
       DiagLog("1c before forced_shader_names");

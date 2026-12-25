@@ -1,17 +1,14 @@
-// Final composite replacement (HDR output).
+// Final composite replacement (HDR10 PQ / scRGB / SDR output).
 //
-// The engine's own shader is a pass through at its default settings: with
-// Exposure = Gamma = Contrast = 1 it evaluates
-//   pow(pow(c / 0.18, Contrast) * 0.18, 1 / Gamma) * Exposure == c
-// so what it receives is the *linear* scene colour with 1.0 == SDR white (mid grey 0.18),
-// and it writes it straight into the back buffer (R16G16B16A16_FLOAT / scRGB once Luma has
-// upgraded the swapchain). Measured on the running game with RenderDoc, 2026-11-06.
-//
-// This shader keeps the linear pipeline but does the two jobs the engine never did:
-//   * HDR: scale by the paper white (203 nits by default) so that scene 1.0 lands at 203
-//     nits and highlights (measured up to 3.19) reach ~650 nits.
-//   * SDR: encode with sRGB, because the scRGB buffer is read back as sRGB by Windows in that
-//     mode and the engine used to rely on the hardware doing it via an sRGB RTV.
+// The engine's own pass receives gamma 2.2 encoded scene colour (0x13D78644 encodes the linear
+// scene with pow(x, 1/2.2) before TAA/UI) and writes it straight into the back buffer. Earlier
+// versions of this shader treated the input as linear, which lifted shadows ~10x and compressed
+// highlights. Now the input is decoded back to linear light first (including >1.0 highlights),
+// picture parameters run in linear light, and the result is encoded for the active output:
+//   * HDR10 PQ: linear BT.709 -> BT.2020, scaled by paper white, pushed through ST.2084 into
+//     the R10G10B10A2_UNORM / G2084_NONE_P2020 back buffer.
+//   * scRGB: linear nits / 80 into the FP16 scRGB back buffer.
+//   * SDR: re-encoded gamma 2.2 into the G22_NONE_P709 back buffer.
 //
 // Luma's display composition is deliberately kept off (it crashes this game, see main.cpp).
 //
@@ -49,6 +46,9 @@ SamplerState sColor : register(s0);
 Texture2D<float4> tDisplay : register(t1);
 
 // Luma global settings, fallback only. Only the header matters here.
+#ifndef LUMA_SETTINGS_CB_INDEX
+#define LUMA_SETTINGS_CB_INDEX b13
+#endif
 cbuffer LumaSettings : register(LUMA_SETTINGS_CB_INDEX)
 {
     struct
@@ -70,6 +70,7 @@ static const float SRGB_WHITE_NITS = 80.0;
 static const float DEFAULT_PAPER_WHITE_NITS = 203.0;
 static const float DEFAULT_PEAK_WHITE_NITS = 1000.0;
 static const float DISPLAY_MAGIC = 12345.0;
+static const float DISPLAY_MAGIC_LINEAR = 12346.0;
 
 // ---------------------------------------------------------------------------
 // Highlight curves (HDR only).
@@ -151,6 +152,28 @@ static float3 ApplyHighlightCurve(uint mode, float3 colour, float white_point)
     return CurveRaw(mode, max(colour, 0.0), white_point) / max(k, 1e-5) * pivot;
 }
 
+static float3 Rec709ToRec2020(float3 c)
+{
+    // ITU-R BT.2087-0 linear BT.709 -> linear BT.2020 (rows sum to 1).
+    return float3(
+        dot(c, float3(0.6274039, 0.3292830, 0.0433131)),
+        dot(c, float3(0.0690973, 0.9195404, 0.0113623)),
+        dot(c, float3(0.0163914, 0.0880133, 0.8955953)));
+}
+
+static float3 LinearToPQ(float3 linear_norm)
+{
+    // SMPTE ST.2084 inverse EOTF: linear normalized to 10000 nits -> PQ code value.
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 4096.0 * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 4096.0 * 32.0;
+    const float c3 = 2392.0 / 4096.0 * 32.0;
+    const float3 y = pow(max(linear_norm, 0.0), m1);
+    const float3 n = (c1 + c2 * y) / (1.0 + c3 * y);
+    return pow(n, m2);
+}
+
 struct PSIn
 {
     float2 uv : TEXCOORD0;
@@ -161,7 +184,8 @@ float4 main(PSIn input) : SV_Target0
     float4 display = tDisplay.Load(int3(0, 0, 0));
     float4 picture = tDisplay.Load(int3(1, 0, 0));
     const bool has_display = abs(display.w - DISPLAY_MAGIC) < 0.5;
-    const bool has_picture = has_display && abs(picture.w - DISPLAY_MAGIC) < 0.5;
+    const bool input_already_linear = has_display && abs(picture.w - DISPLAY_MAGIC_LINEAR) < 0.5;
+    const bool has_picture = has_display && (abs(picture.w - DISPLAY_MAGIC) < 0.5 || input_already_linear);
 
     // Assume HDR when nothing tells us otherwise: paper white scaling is the whole point here.
     uint display_mode = 1;
@@ -175,7 +199,8 @@ float4 main(PSIn input) : SV_Target0
     }
     else if (LumaSettings.GamePaperWhiteNits > 1.0)
     {
-        display_mode = LumaSettings.DisplayMode;
+        // Luma's DisplayMode is 0 SDR, 1 HDR, 2 SDRInHDR: only SDR maps to our 0, HDR to HDR10.
+        display_mode = (LumaSettings.DisplayMode == 0u) ? 0u : 1u;
         paper_white = LumaSettings.GamePaperWhiteNits;
     }
 
@@ -185,12 +210,15 @@ float4 main(PSIn input) : SV_Target0
     uint highlight_curve = (has_picture && picture.z > 0.0) ? (uint)(picture.z + 0.5) : 0u;
     float peak_white = (has_display && display.z > 1.0) ? display.z : DEFAULT_PEAK_WHITE_NITS;
 
-    // Linear scene colour, 1.0 == SDR white.
-    float3 colour = tColor.Sample(sColor, input.uv).rgb;
+    // The upstream pass (0x13D78644) encodes the linear scene colour with gamma 2.2 before
+    // TAA/UI; decode back to linear light to preserve >1.0 HDR highlights.
+    float3 colour = max(tColor.Sample(sColor, input.uv).rgb, 0.0);
+    if (!input_already_linear)
+        colour = pow(colour, 2.2);
 
     // The engine applied the in game brightness as a plain multiplier at the very end; keep
     // that behaviour so the game's own brightness slider still works.
-    colour *= Exposure;
+    colour *= max(Exposure, 0.0);
 
     // Contrast and gamma, in linear scene light and before the paper white scale. Negative
     // values would come out NaN through pow() (linear scene colour can dip slightly below zero
@@ -201,14 +229,10 @@ float4 main(PSIn input) : SV_Target0
     if (abs(gamma_value - 1.0) > 1e-4)
         colour = pow(colour, 1.0 / gamma_value);
 
-    if (display_mode == 0)
+    if (display_mode == 0u)
     {
-        // SDR: hand the buffer the linear values the engine used to write, i.e. behave exactly
-        // like the original pass through shader. The back buffer is still the scRGB FP16
-        // container here (swapchain upgrade stays on in SDR), so encoding to sRGB first would
-        // be decoded again downstream and look washed out (measured 2026-11-06: max 0.999,
-        // >1.0 0%, visibly grey).
-        return float4(colour, 1.0);
+        // SDR: encode back to gamma 2.2 for the G22_NONE_P709 back buffer.
+        return float4(pow(saturate(colour), 1.0 / 2.2), 1.0);
     }
 
     // HDR: optional highlight curve, then the paper white scale. The curve runs in paper units
@@ -222,5 +246,18 @@ float4 main(PSIn input) : SV_Target0
         colour = min(colour, white_point);
     }
 
-    return float4(colour * (paper_white / SRGB_WHITE_NITS), 1.0);
+    // Absolute linear light in nits; peak white is a real ceiling.
+    float3 nits = colour * paper_white;
+    if (peak_white > 1.0)
+        nits = min(nits, peak_white);
+
+    if (display_mode == 2u)
+    {
+        // scRGB fallback: linear BT.709 light, 1.0 == 80 nits.
+        return float4(nits / SRGB_WHITE_NITS, 1.0);
+    }
+
+    // HDR10 PQ: linear BT.709 -> linear BT.2020, then ST.2084 (10000 nit peak).
+    float3 rec2020 = max(Rec709ToRec2020(nits), 0.0);
+    return float4(saturate(LinearToPQ(rec2020 / 10000.0)), 1.0);
 }

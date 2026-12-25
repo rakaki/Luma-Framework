@@ -143,10 +143,9 @@ PSOut main(PSIn i)
         const float2 uv_prev = ProjectToUv(world, prev_right, prev_up, prev_front, prev_pos);
         if (uv_prev.x >= 0.0 || uv_prev.y >= 0.0)
         {
-            // Pixels, +y up (DLSS convention: positive Y points towards the top of the screen).
-            // The scale is the render size: DLSS resamples motion vectors in input pixels.
-            mv_pixels = (i.uv - uv_prev) * LumaData.GameData.MvSize;
-            mv_pixels.y = -mv_pixels.y;
+            // Pixels, prev - curr in screen space (+x right, +y down -> positive when moving towards top-left;
+            // matches DLSS/FSR backward motion vector convention: prev_px = curr_px + mv * InMVScale).
+            mv_pixels = (uv_prev - i.uv) * LumaData.GameData.MvSize;
             // Both the depth this world position was rebuilt from and the previous frame's
             // camera produce the sub-pixel jitter as if it were camera motion (a static camera
             // with jitter J yields mv == J), so DLSS would compensate the jitter twice and
